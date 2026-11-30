@@ -1,3 +1,7 @@
+---
+
+Powered by [⚡ ODAC](https://odac.run)
+
 ### ✨ What's New
 
 - **dev:** live reload open tabs on save
