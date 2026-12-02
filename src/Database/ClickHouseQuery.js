@@ -19,6 +19,7 @@ const OPERATORS = new Set(['=', '==', '!=', '<>', '<', '<=', '>', '>=', 'LIKE', 
  *   await Odac.DB.analytics.events.select('path', 'count() AS c').groupBy('path').orderBy('c', 'desc').limit(10)
  *   await Odac.DB.analytics.events.where({user_id: 42}).orderBy('created_at', 'desc').first()
  *   await Odac.DB.analytics.events.where('created_at', '>=', '2026-01-01').count()
+ *   for await (const row of Odac.DB.analytics.events.where({site: 'a'}).stream()) { ... }
  */
 class ClickHouseQuery {
   /**
@@ -153,6 +154,19 @@ class ClickHouseQuery {
     this._columns = ['count() AS count']
     const rows = await this._execute()
     return rows.length > 0 ? Number(Object.values(rows[0])[0]) || 0 : 0
+  }
+
+  /**
+   * Executes the query as a row stream instead of buffering every row.
+   * Why: exports and backfills read more rows than should sit in memory at once.
+   * See ClickHouseAdapter.stream() for cleanup and cancellation semantics.
+   *
+   *   for await (const row of Odac.DB.analytics.events.where({site}).orderBy('t').stream()) { ... }
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {AsyncGenerator<object>}
+   */
+  stream(options) {
+    return this._adapter.stream(this.toSQL(), undefined, options)
   }
 
   /**

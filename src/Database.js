@@ -423,8 +423,10 @@ const buildQueryBuilder = (knexInstance, tableName) => {
  *   Odac.DB.analytics.events.buffer.insert(row)                  — write-behind batched insert
  *   Odac.DB.analytics.events.select('path','count() AS c').groupBy('path')  — fluent read
  *   Odac.DB.analytics.events.where({user_id: 42}).first()        — fluent read → single row
+ *   Odac.DB.analytics.events.where({site}).stream()              — fluent read → row iterator
  *   Odac.DB.analytics.events.query('SELECT ...', params)         — table-scoped raw read
  *   Odac.DB.analytics.raw('SELECT ... {id:UInt64}', {id})        — connection-level raw
+ *   Odac.DB.analytics.stream('SELECT ...', params, {signal})     — connection-level row stream
  * @param {object} adapter - ClickHouseAdapter instance
  * @param {string} tableName - Target table
  * @returns {ClickHouseQuery} Fluent read builder augmented with write/raw helpers

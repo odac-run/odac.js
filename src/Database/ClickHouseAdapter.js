@@ -11,6 +11,7 @@ const {DIALECT, quoteIdent} = require('./ClickHouse')
  * the narrow, honest set of operations ODAC actually needs against ClickHouse:
  *   - raw(sql, params?)        → run any statement (auto-routes reads vs. DDL/commands)
  *   - query(sql, params?)      → SELECT/SHOW/DESCRIBE returning rows
+ *   - stream(sql, params?, {signal}?) → async iterator of rows, never buffers the result
  *   - exec(sql, params?)       → DDL / commands with no result set
  *   - insert(table, rows)      → batch INSERT (the one write pattern ClickHouse is built for)
  *   - hasTable(name) / columnInfo(name) → introspection for the migration engine
@@ -106,6 +107,38 @@ class ClickHouseAdapter {
   async query(sql, params) {
     const resultSet = await this._conn().query({query: sql, format: 'JSONEachRow', ...bindParams(params)})
     return resultSet.json()
+  }
+
+  /**
+   * Streams the rows of a read query one at a time, without holding the result in memory.
+   * Why: query() buffers the whole result set; an export or a backfill over millions of rows
+   * would hold all of them at once. Rows are decoded as they arrive (JSONEachRow).
+   *
+   * The query is sent on the first iteration. Leaving the loop early (break, return, throw)
+   * closes the response, which releases the socket. `signal` cancels the request while it is
+   * in flight, e.g. when the client that asked for an export disconnects.
+   *
+   *   for await (const row of Odac.DB.analytics.stream('SELECT * FROM hits WHERE site = {s:String}', {s})) { ... }
+   *   Readable.from(Odac.DB.analytics.stream(sql, params)).pipe(transform).pipe(res)
+   * @param {string} sql - A read statement (SELECT / WITH / SHOW / DESCRIBE / EXISTS)
+   * @param {Object<string, *>} [params] - Values for the `{name:Type}` placeholders
+   * @param {{signal?: AbortSignal}} [options]
+   * @returns {AsyncGenerator<object>} Row objects
+   */
+  async *stream(sql, params, options = {}) {
+    if (!this._isRead(sql)) throw new TypeError('ODAC ClickHouse: stream() takes a read statement (SELECT, WITH, SHOW, DESCRIBE, EXISTS).')
+    const request = {query: sql, format: 'JSONEachRow', ...bindParams(params)}
+    if (options.signal) request.abort_signal = options.signal
+
+    const resultSet = await this._conn().query(request)
+    try {
+      for await (const rows of resultSet.stream()) {
+        for (const row of rows) yield row.json()
+      }
+    } finally {
+      // Idempotent after a full read; on an early exit it destroys the response stream.
+      resultSet.close()
+    }
   }
 
   /**

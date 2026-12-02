@@ -289,7 +289,7 @@ const some = await Odac.DB.analytics.events.whereIn('user_id', [1, 2, 3])
 ```
 
 Available builder methods: `select`, `where` (object / `col, val` / `col, op, val` / `IS NULL`),
-`whereIn`, `groupBy`, `orderBy`, `limit`, `offset`, `first`, `count`, `toSQL`. Awaiting the builder
+`whereIn`, `groupBy`, `orderBy`, `limit`, `offset`, `first`, `count`, `stream`, `toSQL`. Awaiting the builder
 executes it. For anything beyond this surface, drop to raw SQL:
 
 ```javascript
@@ -332,6 +332,41 @@ await Odac.DB.analytics.raw('ALTER TABLE events DELETE WHERE site = {site:String
 - Identifiers (table and column names) cannot be bound. Take them from a fixed allowlist in code.
 - Calling `raw(sql)` with no second argument works exactly as before.
 
+### Streaming large reads
+
+`raw`, `query` and an awaited builder hold the whole result in memory. For exports, backfills and
+any read that can return more rows than you want resident at once, iterate a stream instead: rows
+are decoded as they arrive and memory stays flat whatever the result size.
+
+```javascript
+// Connection level: same SQL and bind parameters as raw()
+for await (const row of Odac.DB.analytics.stream(
+  'SELECT path, t, country FROM events WHERE site = {site:String} ORDER BY t',
+  {site}
+)) {
+  await writer.write(toCsvLine(row))
+}
+
+// Builder level
+for await (const row of Odac.DB.analytics.events.where({site}).orderBy('t').stream()) {
+  // ...
+}
+```
+
+- The query is sent on the first iteration. Leaving the loop early (`break`, `return`, a thrown
+  error) closes the response and releases the connection; nothing else is needed.
+- Pass `{signal}` (an `AbortSignal`) as the third argument to cancel the request in flight, for
+  example when the client that asked for the export disconnects:
+
+  ```javascript
+  const controller = new AbortController()
+  for await (const row of Odac.DB.analytics.stream(sql, params, {signal: controller.signal})) { ... }
+  ```
+
+- Need a Node stream (e.g. for `pipeline`)? Wrap it: `Readable.from(Odac.DB.analytics.stream(sql, params))`.
+  Destroying the readable closes the query.
+- `stream()` takes read statements only (`SELECT`, `WITH`, `SHOW`, `DESCRIBE`, `EXISTS`).
+
 > **Reads only.** The builder has no `update`/`delete` — ClickHouse has no cheap row-level
 > mutations. Model changes as new inserts (with an aggregating engine where appropriate).
 
@@ -346,6 +381,7 @@ anti-patterns:
 | Batch `insert` (single/array) + schema `create`/`add column` | ✅ Supported |
 | Fluent `select`/`where`/`groupBy`/`orderBy`/`limit`/`first`/`count` | ✅ Supported |
 | Raw / analytical reads, typed bind parameters | ✅ Supported |
+| Streaming reads (`stream()`, async iterator) | ✅ Supported |
 | Write-behind `buffer.insert` | ✅ Supported |
 | Table- & column-level `ttl` at `CREATE TABLE` | ✅ Supported (MergeTree family) |
 | `rollup` DSL → multi-tier `TTL … GROUP BY` downsampling | ✅ Compiles to `orderBy` + `ttl` (MergeTree family) |

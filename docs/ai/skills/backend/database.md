@@ -317,10 +317,14 @@ await Odac.DB.analytics.raw(
   {site, from, ids}
 )
 await Odac.DB.analytics.raw('ALTER TABLE events DELETE WHERE site = {site:String}', {site})
+
+// Stream large reads row by row (constant memory); break/throw closes the query
+for await (const row of Odac.DB.analytics.stream('SELECT * FROM events WHERE site = {site:String}', {site}, {signal})) {}
+for await (const row of Odac.DB.analytics.events.where({site}).stream()) {}
 ```
 
 Builder methods: `select`, `where` (object / `col,val` / `col,op,val` / `IS NULL`), `whereIn`,
-`groupBy`, `orderBy`, `limit`, `offset`, `first`, `count`, `toSQL`. Awaiting the builder executes it.
+`groupBy`, `orderBy`, `limit`, `offset`, `first`, `count`, `stream`, `toSQL`. Awaiting the builder executes it.
 
 ### Rules
 1. **Reads only in the builder** — no `update`/`delete`. Model changes as new inserts (aggregating engine where needed).
@@ -328,7 +332,8 @@ Builder methods: `select`, `where` (object / `col,val` / `col,op,val` / `IS NULL
 3. **`buffer` = insert only** — `increment`/`update` are not exposed for ClickHouse connections.
 4. **Schema-first still applies** — define CH tables in `schema/<conn>/*.js` with `engine`/`orderBy`. See migrations.md.
 5. **Bind, never interpolate** — `raw(sql, params)` / `query(sql, params)` / `exec(sql, params)` take a plain object for `{name:Type}` placeholders. Never splice values into SQL or hand-roll an escaping `bind()` helper. Positional `?` arrays throw. Identifiers cannot be bound: allowlist them in code.
-6. **Time-series downsampling** — for metrics/log tables that must shrink over time, use the `rollup` schema field (auto-tiered `TTL … GROUP BY` that keeps recent data fine-grained and buckets old data). Store `sum` + the injected `samples` column and read means as `sum(x) / sum(samples)` — never aggregate `avg`. See migrations.md → ClickHouse Schema.
+6. **Stream big reads** — exports/backfills use `stream(sql, params, {signal})` (or builder `.stream()`), never `raw()` + paging by `OFFSET` or buffering every row. Pass the request's `AbortSignal` so a disconnect cancels the query. `Readable.from(...)` adapts it to Node streams.
+7. **Time-series downsampling** — for metrics/log tables that must shrink over time, use the `rollup` schema field (auto-tiered `TTL … GROUP BY` that keeps recent data fine-grained and buckets old data). Store `sum` + the injected `samples` column and read means as `sum(x) / sum(samples)` — never aggregate `avg`. See migrations.md → ClickHouse Schema.
 
 ## Migration Awareness
 1.  **Schema-First**: Structural DB changes must be defined in `schema/*.js`.
