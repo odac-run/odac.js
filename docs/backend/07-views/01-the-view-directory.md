@@ -82,6 +82,8 @@ When navigating between pages via AJAX, ODAC uses a **server-driven part diffing
 - **Removed parts are cleared** — If the next page does not set a part that the current page had (e.g. navigating away from a page with a sidebar), that element's content is emptied.
 - **`content` is always refreshed** — Because content views are typically URL-dependent (e.g. `/{id}`), the `content` part is always re-rendered regardless of view path.
 - **Skeleton change triggers full reload** — If the next page uses a different skeleton, a full page navigation is performed automatically.
+  The server renders no part for that request: it answers `{skeletonChanged: true}` (never stored by the proxy cache) and the browser loads the full document.
+- **`X-Odac-Page` marks a navigation** - An AJAX navigation response carries the `X-Odac-Page` header only when the browser applies it in place. The skeleton-change answer leaves it out, so tools that count navigations (such as the ODAC agent's analytics) count the full load that follows, not both.
 
 This means a shared sidebar, header, or footer that does not change between pages will never flicker or reload during AJAX navigation.
 
