@@ -16,11 +16,12 @@ ODAC migrations are **declarative**. The `schema/` directory is the single sourc
 1. **Source of Truth**: Always update `schema/*.js` files, not historical migration chains, for structural changes.
 2. **Auto Execution**: Migrations run automatically during app startup via `Database.init()`.
 3. **Cluster Safety**: Auto-migration runs only on `cluster.isPrimary` to prevent race conditions.
-4. **Index Sync**: Define indexes in schema; engine adds/removes them automatically.
-5. **Drop Behavior**: If a column/index is removed from schema, it is removed from DB on next startup.
-6. **Seeds**: Use `seed` + `seedKey` for idempotent reference data. Never seed users or credentials: seeds are re-applied on every startup and reset the row.
-7. **NanoID Columns**: `type: 'nanoid'` maps to string columns and missing values are auto-generated on insert/seed.
-8. **Data Transformations**: Use imperative files under `migration/` only for one-time data migration logic.
+4. **Index Sync**: Define indexes in schema; engine adds/removes them automatically. Indexes match by columns + uniqueness, never by name.
+5. **Drop Behavior**: If a column/index is removed from schema, it is removed from DB on next startup. Only ODAC-named indexes, unique constraints and foreign keys (`<table>_<cols>_index|unique`, `<table>_<col>_foreign`) are ever dropped; objects under any other name (out-of-band constraints like `users_email_key`, expression or partial indexes from `migration/` files) are left alone. Declare one in schema to manage it; it matches the existing object, no duplicate is created.
+6. **Idempotent Startup**: An unchanged schema issues no DDL on restart. `specificType` is compared against the database's canonical type (PostgreSQL aliases such as `int4`, `timestamptz` and `text[]` arrays resolve).
+7. **Seeds**: Use `seed` + `seedKey` for idempotent reference data. Never seed users or credentials: seeds are re-applied on every startup and reset the row.
+8. **NanoID Columns**: `type: 'nanoid'` maps to string columns and missing values are auto-generated on insert/seed.
+9. **Data Transformations**: Use imperative files under `migration/` only for one-time data migration logic.
 
 ## Reference Patterns
 ### 1. Schema File (Final State)

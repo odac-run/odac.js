@@ -245,6 +245,8 @@ await Odac.DB.users.buffer.where(userId).update({last_ip: req.ip})
 Rows accumulate in memory; flushed in chunks of 1000. Auto-flushes when `maxQueueSize` is reached. Past `maxQueueLength` (default 10 × `maxQueueSize`, `0` = no cap) `buffer.insert()` writes directly to the DB and **rejects** on failure — handle the error like a normal insert.
 ```javascript
 await Odac.DB.activity_log.buffer.insert({user_id: userId, action: 'page_view', meta: url})
+// Many rows at once: pass the array (same semantics, one IPC push per 1000 rows). Never loop single calls.
+await Odac.DB.activity_log.buffer.insert(rows)
 ```
 Rows the DB keeps rejecting (after `maxInsertAttempts` flush cycles) move to a dead-letter list capped at `maxDeadLetters` per table (default 1000, oldest dropped with a WARN log; `0` = no cap). Inspect with `buffer.deadLetters()`; remove after handling with `buffer.clearDeadLetters()` (atomic, returns the removed `{row, error, at}` entries).
 
@@ -295,6 +297,7 @@ await Odac.DB.analytics.events.insert([{event: 'a'}, {event: 'b'}])
 
 // Write-behind buffered insert (coalesced into batches — ideal for high-frequency events)
 Odac.DB.analytics.events.buffer.insert({event: 'pageview', path: '/home'})
+Odac.DB.analytics.events.buffer.insert([{event: 'a'}, {event: 'b'}])   // array: one call, not a loop
 await Odac.DB.analytics.events.buffer.flush()
 
 // Fluent SELECT builder (compiles to ClickHouse SQL; identifiers quoted, values escaped)
@@ -310,17 +313,30 @@ const some  = await Odac.DB.analytics.events.whereIn('user_id', [1, 2, 3])
 // Raw SQL escape hatch (connection- or table-scoped)
 await Odac.DB.analytics.raw('SELECT ... FROM events GROUP BY ...')
 await Odac.DB.analytics.events.query('SELECT * FROM events LIMIT 100')
+
+// Bind values with typed {name:Type} placeholders + a plain object (server-side query_params)
+await Odac.DB.analytics.raw(
+  'SELECT count() AS n FROM events WHERE site = {site:String} AND t >= {from:DateTime64(3)} AND id IN {ids:Array(UInt64)}',
+  {site, from, ids}
+)
+await Odac.DB.analytics.raw('ALTER TABLE events DELETE WHERE site = {site:String}', {site})
+
+// Stream large reads row by row (constant memory); break/throw closes the query
+for await (const row of Odac.DB.analytics.stream('SELECT * FROM events WHERE site = {site:String}', {site}, {signal})) {}
+for await (const row of Odac.DB.analytics.events.where({site}).stream()) {}
 ```
 
 Builder methods: `select`, `where` (object / `col,val` / `col,op,val` / `IS NULL`), `whereIn`,
-`groupBy`, `orderBy`, `limit`, `offset`, `first`, `count`, `toSQL`. Awaiting the builder executes it.
+`groupBy`, `orderBy`, `limit`, `offset`, `first`, `count`, `stream`, `toSQL`. Awaiting the builder executes it.
 
 ### Rules
 1. **Reads only in the builder** — no `update`/`delete`. Model changes as new inserts (aggregating engine where needed).
 2. **No `.cache()`** on ClickHouse — OLTP feature only.
 3. **`buffer` = insert only** — `increment`/`update` are not exposed for ClickHouse connections.
 4. **Schema-first still applies** — define CH tables in `schema/<conn>/*.js` with `engine`/`orderBy`. See migrations.md.
-5. **Time-series downsampling** — for metrics/log tables that must shrink over time, use the `rollup` schema field (auto-tiered `TTL … GROUP BY` that keeps recent data fine-grained and buckets old data). Store `sum` + the injected `samples` column and read means as `sum(x) / sum(samples)` — never aggregate `avg`. See migrations.md → ClickHouse Schema.
+5. **Bind, never interpolate** — `raw(sql, params)` / `query(sql, params)` / `exec(sql, params)` take a plain object for `{name:Type}` placeholders. Never splice values into SQL or hand-roll an escaping `bind()` helper. Positional `?` arrays throw. Identifiers cannot be bound: allowlist them in code.
+6. **Stream big reads** — exports/backfills use `stream(sql, params, {signal})` (or builder `.stream()`), never `raw()` + paging by `OFFSET` or buffering every row. Pass the request's `AbortSignal` so a disconnect cancels the query. `Readable.from(...)` adapts it to Node streams.
+7. **Time-series downsampling** — for metrics/log tables that must shrink over time, use the `rollup` schema field (auto-tiered `TTL … GROUP BY` that keeps recent data fine-grained and buckets old data). Store `sum` + the injected `samples` column and read means as `sum(x) / sum(samples)` — never aggregate `avg`. See migrations.md → ClickHouse Schema.
 
 ## Migration Awareness
 1.  **Schema-First**: Structural DB changes must be defined in `schema/*.js`.

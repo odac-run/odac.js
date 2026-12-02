@@ -278,14 +278,14 @@ const buildQueryBuilder = (knexInstance, tableName) => {
   const connectionKey = knexInstance._odacConnectionKey || 'default'
 
   // Write-Behind Cache: Odac.DB.posts.buffer.where(id).update({...}) / .increment('col') / .get('col')
-  //                     Odac.DB.posts.buffer.insert(row) / .flush()
+  //                     Odac.DB.posts.buffer.insert(row | [...rows]) / .flush()
   qb.buffer = {
     where: where => ({
       update: data => writeBuffer.update(connectionKey, prop, where, data),
       increment: (column, delta = 1) => writeBuffer.increment(connectionKey, prop, where, column, delta),
       get: column => writeBuffer.get(connectionKey, prop, where, column)
     }),
-    insert: row => writeBuffer.insert(connectionKey, prop, row),
+    insert: rows => writeBuffer.insert(connectionKey, prop, rows),
     flush: () => writeBuffer.flush(connectionKey, prop),
     deadLetters: () => writeBuffer.deadLetters(connectionKey, prop),
     clearDeadLetters: () => writeBuffer.clearDeadLetters(connectionKey, prop)
@@ -420,11 +420,13 @@ const buildQueryBuilder = (knexInstance, tableName) => {
  * .cache() are intentionally absent — they are OLTP-only.
  *
  *   Odac.DB.analytics.events.insert(row | [...rows])              — batch insert (single or array)
- *   Odac.DB.analytics.events.buffer.insert(row)                  — write-behind batched insert
+ *   Odac.DB.analytics.events.buffer.insert(row | [...rows])      — write-behind batched insert
  *   Odac.DB.analytics.events.select('path','count() AS c').groupBy('path')  — fluent read
  *   Odac.DB.analytics.events.where({user_id: 42}).first()        — fluent read → single row
- *   Odac.DB.analytics.events.query('SELECT ...')                 — table-scoped raw read
- *   Odac.DB.analytics.raw('SELECT ...')                          — connection-level raw
+ *   Odac.DB.analytics.events.where({site}).stream()              — fluent read → row iterator
+ *   Odac.DB.analytics.events.query('SELECT ...', params)         — table-scoped raw read
+ *   Odac.DB.analytics.raw('SELECT ... {id:UInt64}', {id})        — connection-level raw
+ *   Odac.DB.analytics.stream('SELECT ...', params, {signal})     — connection-level row stream
  * @param {object} adapter - ClickHouseAdapter instance
  * @param {string} tableName - Target table
  * @returns {ClickHouseQuery} Fluent read builder augmented with write/raw helpers
@@ -437,10 +439,10 @@ const buildClickHouseTable = (adapter, tableName) => {
 
   // Batch insert accepts a single object or an array for DX parity with the SQL path.
   query.insert = rows => adapter.insert(tableName, Array.isArray(rows) ? rows : [rows])
-  query.raw = sql => adapter.raw(sql)
-  query.query = sql => adapter.query(sql)
+  query.raw = (sql, params) => adapter.raw(sql, params)
+  query.query = (sql, params) => adapter.query(sql, params)
   query.buffer = {
-    insert: row => writeBuffer.insert(connectionKey, tableName, row),
+    insert: rows => writeBuffer.insert(connectionKey, tableName, rows),
     flush: () => writeBuffer.flush(connectionKey, tableName),
     deadLetters: () => writeBuffer.deadLetters(connectionKey, tableName),
     clearDeadLetters: () => writeBuffer.clearDeadLetters(connectionKey, tableName)
@@ -457,7 +459,7 @@ const buildClickHouseTable = (adapter, tableName) => {
  * @returns {*}
  */
 const clickhouseProxyGet = (adapter, prop) => {
-  if (prop === 'run') return sql => adapter.raw(sql)
+  if (prop === 'run') return (sql, params) => adapter.raw(sql, params)
   if (prop === 'table') return tableName => buildClickHouseTable(adapter, tableName)
 
   if (typeof adapter[prop] === 'function') return adapter[prop].bind(adapter)

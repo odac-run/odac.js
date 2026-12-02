@@ -32,7 +32,7 @@ const nanoid = require('./nanoid')
  *   Odac.DB.posts.buffer.where(id).increment('views', 5)
  *   Odac.DB.posts.buffer.where(id).get('views')
  *   Odac.DB.posts.buffer.where(id).update({active_date: new Date()})
- *   Odac.DB.posts.buffer.insert(row)
+ *   Odac.DB.posts.buffer.insert(row | [...rows])
  *   Odac.DB.posts.buffer.flush()
  *   Odac.DB.buffer.flush()       — global flush
  */
@@ -62,8 +62,9 @@ const LOCK_TTL = 10
 const ATTEMPTS = '__odac_wb_attempts'
 // Checkpoint prefixes in Storage: counters, updates, queues, dead letters.
 const CHECKPOINT_PREFIXES = ['wb:c:', 'wb:u:', 'wb:q:', 'wb:d:']
-// Dead letters sent per rpush; far below the argument count that overflows the call stack.
-const DEAD_LETTER_CHUNK = 1000
+// Items sent per rpush (queued rows, dead letters); far below the argument count that
+// overflows the call stack when spread.
+const RPUSH_CHUNK = 1000
 
 class WriteBuffer {
   constructor() {
@@ -153,42 +154,65 @@ class WriteBuffer {
   }
 
   /**
-   * Buffers a row for batch INSERT. Auto-flushes when maxQueueSize is reached.
+   * Buffers one row, or an array of rows, for batch INSERT. Auto-flushes when maxQueueSize is reached.
    *
    * Why: Ipc.rpush appends to a shared list — multiple workers/servers contribute rows
-   * that are drained to the database in a single INSERT batch.
+   * that are drained to the database in a single INSERT batch. An array is appended in
+   * chunked rpush calls, so a caller holding many rows (an ingest batch) pays one IPC round
+   * trip per chunk instead of several per row.
    * Once the queue reaches maxQueueLength (the flush is failing or cannot keep up), rows
    * are inserted directly instead: the queue stops growing, no row is dropped, and an
    * outage surfaces to the caller as a rejected insert rather than silent memory growth.
+   * An array fills only the room left under the cap and sends the rest to the database, as the
+   * same rows passed one call at a time would; rows already queued stay queued if that fails.
+   * @param {string} connection
+   * @param {string} table
+   * @param {object|object[]} rows - A row object or an array of row objects
+   * @returns {Promise<true>}
+   * @throws {TypeError} When a row is not a plain object (nothing is queued).
    * @throws When the queue is full and the direct insert fails.
    */
-  async insert(connection, table, row) {
+  async insert(connection, table, rows) {
+    const batch = Array.isArray(rows) ? rows : [rows]
+    if (batch.length === 0) return true
+    for (const row of batch) {
+      if (!row || typeof row !== 'object' || Array.isArray(row)) {
+        throw new TypeError(`[WriteBuffer] buffer.insert() for ${table} takes a row object or an array of row objects.`)
+      }
+    }
+
     // Auto-generate nanoid values for columns defined as type 'nanoid' in schema.
     // Why: The Database.js proxy nanoid injection only covers direct QB calls.
     // WriteBuffer bypasses that proxy — rows must be populated here before queuing.
     const nanoidCols = this._nanoidColumns?.[connection]?.[table]
     if (nanoidCols) {
-      for (const {column, size} of nanoidCols) {
-        if (!row[column]) row[column] = nanoid(size)
+      for (const row of batch) {
+        for (const {column, size} of nanoidCols) {
+          if (!row[column]) row[column] = nanoid(size)
+        }
       }
     }
 
     const queueKey = `${connection}:${table}`
+    const key = `wb:q:${queueKey}`
+    const cap = this._config.maxQueueLength
     if (this._overflowing.has(queueKey)) {
-      if ((await Odac.Ipc.llen(`wb:q:${queueKey}`)) >= this._config.maxQueueLength) return this._insertDirect(connection, table, row)
+      if ((await Odac.Ipc.llen(key)) >= cap) return this._insertDirect(connection, table, batch)
       this._overflowing.delete(queueKey)
     }
 
-    const length = await Odac.Ipc.rpush(`wb:q:${queueKey}`, row)
-    await Odac.Ipc.sadd('wb:idx:queues', queueKey)
-    if (this._config.maxQueueLength > 0 && length >= this._config.maxQueueLength) {
-      if (!this._overflowing.has(queueKey)) {
-        console.error(
-          `\x1b[31m[WriteBuffer]\x1b[0m Insert queue for ${table} reached maxQueueLength (${length} rows); inserting directly until it drains.`
-        )
-      }
-      this._overflowing.add(queueKey)
+    // An array fills only the room left under the cap; the rest goes straight to the database,
+    // exactly where the same rows passed one call at a time would have gone. A single row skips
+    // the extra llen round trip and is checked after its push, as before.
+    let toQueue = batch.length
+    if (cap > 0 && batch.length > 1) toQueue = Math.max(0, Math.min(batch.length, cap - (await Odac.Ipc.llen(key))))
+
+    let length = 0
+    for (let i = 0; i < toQueue; i += RPUSH_CHUNK) {
+      length = await Odac.Ipc.rpush(key, ...batch.slice(i, Math.min(i + RPUSH_CHUNK, toQueue)))
     }
+    if (toQueue > 0) await Odac.Ipc.sadd('wb:idx:queues', queueKey)
+    if (cap > 0 && (toQueue < batch.length || length >= cap)) this._markOverflow(queueKey, table, Math.max(length, cap))
 
     // Auto-flush when queue exceeds threshold. One at a time per process: while the database
     // rejects the batch, every further insert would otherwise start another full attempt.
@@ -199,19 +223,37 @@ class WriteBuffer {
         .finally(() => (this._autoFlushing = false))
     }
 
+    if (toQueue < batch.length) return this._insertDirect(connection, table, batch.slice(toQueue))
     return true
   }
 
   /**
-   * Inserts one row past the queue cap, so neither a dead database nor a lagging flush
-   * grows the queue further. Buffering resumes once the queue length drops below the cap.
+   * Switches a queue to direct inserts after it reached maxQueueLength, logging the first time.
    */
-  async _insertDirect(connection, table, row) {
+  _markOverflow(queueKey, table, length) {
+    if (this._overflowing.has(queueKey)) return
+    console.error(
+      `\x1b[31m[WriteBuffer]\x1b[0m Insert queue for ${table} reached maxQueueLength (${length} rows); inserting directly until it drains.`
+    )
+    this._overflowing.add(queueKey)
+  }
+
+  /**
+   * Inserts rows past the queue cap, so neither a dead database nor a lagging flush
+   * grows the queue further. Buffering resumes once the queue length drops below the cap.
+   * Rows go in insertBatchSize chunks, each one statement.
+   */
+  async _insertDirect(connection, table, rows) {
     const knex = this._connections?.[connection]
     if (!knex) throw new Error(`[WriteBuffer] Unknown connection "${connection}"`)
+    const size = this._config.insertBatchSize
+    const isClickHouse = this._dialect(knex) === 'clickhouse'
     try {
-      if (this._dialect(knex) === 'clickhouse') await knex.insert(table, [row])
-      else await knex(table).insert(row)
+      for (let i = 0; i < rows.length; i += size) {
+        const chunk = rows.slice(i, i + size)
+        if (isClickHouse) await knex.insert(table, chunk)
+        else await knex(table).insert(chunk)
+      }
     } catch (error) {
       throw new Error(`[WriteBuffer] Insert queue for ${table} is full and the direct insert failed: ${error?.message ?? error}`, {
         cause: error
@@ -296,8 +338,8 @@ class WriteBuffer {
     const max = this._config.maxDeadLetters
     const kept = max > 0 && letters.length > max ? letters.slice(-max) : letters
     let length = 0
-    for (let i = 0; i < kept.length; i += DEAD_LETTER_CHUNK) {
-      length = await Odac.Ipc.rpush(key, ...kept.slice(i, i + DEAD_LETTER_CHUNK))
+    for (let i = 0; i < kept.length; i += RPUSH_CHUNK) {
+      length = await Odac.Ipc.rpush(key, ...kept.slice(i, i + RPUSH_CHUNK))
     }
     await Odac.Ipc.sadd('wb:idx:dlq', queueKey)
     let dropped = letters.length - kept.length

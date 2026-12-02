@@ -83,6 +83,12 @@ npx odac migrate
 ✅ 3 operation(s) completed.
 ```
 
+### Indexes and Constraints Created Outside the Schema
+
+The engine only drops what it created. An undeclared index, unique constraint or foreign key is dropped only when it carries the name ODAC gives it (`<table>_<columns>_index`, `<table>_<columns>_unique`, `<table>_<column>_foreign`). Anything else was created out of band (a migration file, raw SQL, a table that predates `schema/`) and is left alone: for example a PostgreSQL `UNIQUE` constraint named `users_email_key`, or an expression or partial index such as `CREATE INDEX ... ON posts ((meta->>'slug')) WHERE published`. To hand such an object to the schema, declare it under `indexes` (or `references` for a foreign key): it is matched by its columns and uniqueness, not by its name, so no second index is created.
+
+A restart with an unchanged schema issues no DDL. `specificType` columns are compared against the type the database reports, with PostgreSQL aliases resolved (`text[]`, `int4` = `integer`, `timestamptz` = `timestamp with time zone`).
+
 ### Destructive Changes in Production
 
 Dropping a column, changing its type, or shortening its length can destroy data. With `NODE_ENV=production` these operations are **not applied** (on startup or via `npx odac migrate`); everything else in the diff is. The skipped operations are logged and listed with `(skipped: destructive)`. This protects against renaming a column (a drop plus an add), rolling back to an older release, or an old instance restarting during a rolling deploy.

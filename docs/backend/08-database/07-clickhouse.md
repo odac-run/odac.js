@@ -254,6 +254,7 @@ await Odac.DB.analytics.events.insert([{ event: 'login', user_id: 42 }])
 
 // Write-behind buffered insert — coalesced into batches (ideal for high-frequency events)
 Odac.DB.analytics.events.buffer.insert({ event: 'pageview', path: '/home' })
+Odac.DB.analytics.events.buffer.insert([{ event: 'a' }, { event: 'b' }])   // many rows: one call
 await Odac.DB.analytics.events.buffer.flush()   // force flush
 ```
 
@@ -289,7 +290,7 @@ const some = await Odac.DB.analytics.events.whereIn('user_id', [1, 2, 3])
 ```
 
 Available builder methods: `select`, `where` (object / `col, val` / `col, op, val` / `IS NULL`),
-`whereIn`, `groupBy`, `orderBy`, `limit`, `offset`, `first`, `count`, `toSQL`. Awaiting the builder
+`whereIn`, `groupBy`, `orderBy`, `limit`, `offset`, `first`, `count`, `stream`, `toSQL`. Awaiting the builder
 executes it. For anything beyond this surface, drop to raw SQL:
 
 ```javascript
@@ -301,6 +302,71 @@ const rows = await Odac.DB.analytics.raw(
 // Table-scoped raw read
 const recent = await Odac.DB.analytics.events.query('SELECT * FROM events ORDER BY created_at DESC LIMIT 100')
 ```
+
+### Bind parameters
+
+Never build raw SQL by concatenating values. `raw`, `query` and `exec` take a second argument: an
+object of values for ClickHouse's typed `{name:Type}` placeholders. The values travel separately
+from the SQL (`query_params`) and the server parses each one as its declared type, so a value can
+never change the statement.
+
+```javascript
+const rows = await Odac.DB.analytics.raw(
+  `SELECT path, count() AS c
+     FROM events
+    WHERE site = {site:String}
+      AND created_at >= {from:DateTime64(3)}
+      AND country IN {countries:Array(String)}
+    GROUP BY path ORDER BY c DESC LIMIT {limit:UInt32}`,
+  {site, from: new Date(Date.now() - 86400000), countries: ['TR', 'DE'], limit: 10}
+)
+
+// Commands bind the same way
+await Odac.DB.analytics.raw('ALTER TABLE events DELETE WHERE site = {site:String}', {site})
+```
+
+- Placeholders are named and typed: `{id:UInt64}`, `{day:Date}`, `{at:DateTime64(3)}`,
+  `{ids:Array(String)}`, `{v:Nullable(String)}`. A name may be used more than once.
+- Pass a plain object. Positional `?` bindings (Knex style) are not supported on ClickHouse and an
+  array is rejected with a `TypeError`, as is a name outside `[A-Za-z_][A-Za-z0-9_]*`.
+- A `Date` is sent as an exact instant (milliseconds kept); `null` binds as `NULL` for `Nullable` types.
+- Identifiers (table and column names) cannot be bound. Take them from a fixed allowlist in code.
+- Calling `raw(sql)` with no second argument works exactly as before.
+
+### Streaming large reads
+
+`raw`, `query` and an awaited builder hold the whole result in memory. For exports, backfills and
+any read that can return more rows than you want resident at once, iterate a stream instead: rows
+are decoded as they arrive and memory stays flat whatever the result size.
+
+```javascript
+// Connection level: same SQL and bind parameters as raw()
+for await (const row of Odac.DB.analytics.stream(
+  'SELECT path, t, country FROM events WHERE site = {site:String} ORDER BY t',
+  {site}
+)) {
+  await writer.write(toCsvLine(row))
+}
+
+// Builder level
+for await (const row of Odac.DB.analytics.events.where({site}).orderBy('t').stream()) {
+  // ...
+}
+```
+
+- The query is sent on the first iteration. Leaving the loop early (`break`, `return`, a thrown
+  error) closes the response and releases the connection; nothing else is needed.
+- Pass `{signal}` (an `AbortSignal`) as the third argument to cancel the request in flight, for
+  example when the client that asked for the export disconnects:
+
+  ```javascript
+  const controller = new AbortController()
+  for await (const row of Odac.DB.analytics.stream(sql, params, {signal: controller.signal})) { ... }
+  ```
+
+- Need a Node stream (e.g. for `pipeline`)? Wrap it: `Readable.from(Odac.DB.analytics.stream(sql, params))`.
+  Destroying the readable closes the query.
+- `stream()` takes read statements only (`SELECT`, `WITH`, `SHOW`, `DESCRIBE`, `EXISTS`).
 
 > **Reads only.** The builder has no `update`/`delete` — ClickHouse has no cheap row-level
 > mutations. Model changes as new inserts (with an aggregating engine where appropriate).
@@ -315,8 +381,9 @@ anti-patterns:
 | ------- | ---------- |
 | Batch `insert` (single/array) + schema `create`/`add column` | ✅ Supported |
 | Fluent `select`/`where`/`groupBy`/`orderBy`/`limit`/`first`/`count` | ✅ Supported |
-| Raw / analytical reads | ✅ Supported |
-| Write-behind `buffer.insert` | ✅ Supported |
+| Raw / analytical reads, typed bind parameters | ✅ Supported |
+| Streaming reads (`stream()`, async iterator) | ✅ Supported |
+| Write-behind `buffer.insert` (single row or array) | ✅ Supported |
 | Table- & column-level `ttl` at `CREATE TABLE` | ✅ Supported (MergeTree family) |
 | `rollup` DSL → multi-tier `TTL … GROUP BY` downsampling | ✅ Compiles to `orderBy` + `ttl` (MergeTree family) |
 | Table-level TTL auto-sync (`MODIFY TTL` / `REMOVE TTL`) | ✅ Diffed vs last-applied expression |

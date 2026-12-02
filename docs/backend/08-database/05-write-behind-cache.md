@@ -118,9 +118,20 @@ await Odac.DB.activity_log.buffer.insert({
 })
 ```
 
+Already holding many rows (an ingest batch, a webhook payload)? Pass the array in one call. It is
+queued exactly as the same rows passed one at a time, with one IPC round trip per 1,000 rows instead
+of one per row:
+
+```javascript
+await Odac.DB.activity_log.buffer.insert(events.map(e => ({user_id: e.user, action: e.type, created_at: e.at})))
+```
+
+Every element must be a row object; anything else rejects with a `TypeError` before a row is queued.
+An empty array is a no-op.
+
 The queue auto-flushes immediately if it exceeds `maxQueueSize` (default: 10,000 rows).
 
-If the queue keeps growing because flushes fail (database outage) or cannot keep up, it is capped at `maxQueueLength` (default: 10 × `maxQueueSize`). Past the cap, `buffer.insert()` writes the row straight to the database instead of queuing it, and **rejects** if that write fails. No row is dropped and memory stays bounded; buffering resumes once the queue drains below the cap. Rows inserted directly may land before older queued rows. Set `maxQueueLength` to `0` to disable the cap.
+If the queue keeps growing because flushes fail (database outage) or cannot keep up, it is capped at `maxQueueLength` (default: 10 × `maxQueueSize`). Past the cap, `buffer.insert()` writes the row straight to the database instead of queuing it, and **rejects** if that write fails. No row is dropped and memory stays bounded; buffering resumes once the queue drains below the cap. Rows inserted directly may land before older queued rows. An array fills only the room left under the cap and inserts the rest directly; if that direct insert fails, the rows already queued stay queued. Set `maxQueueLength` to `0` to disable the cap.
 
 ---
 
