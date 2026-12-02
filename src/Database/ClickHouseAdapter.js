@@ -9,15 +9,19 @@ const {DIALECT, quoteIdent} = require('./ClickHouse')
  * (no row-level UPDATE/DELETE transactions, no FK, batch-insert-oriented writes) does not
  * map onto the SQL query builder. Rather than fake a full Knex surface, this adapter exposes
  * the narrow, honest set of operations ODAC actually needs against ClickHouse:
- *   - raw(sql)            → run any statement (auto-routes reads vs. DDL/commands)
- *   - query(sql)          → SELECT/SHOW/DESCRIBE returning rows
- *   - exec(sql)           → DDL / commands with no result set
- *   - insert(table, rows) → batch INSERT (the one write pattern ClickHouse is built for)
+ *   - raw(sql, params?)        → run any statement (auto-routes reads vs. DDL/commands)
+ *   - query(sql, params?)      → SELECT/SHOW/DESCRIBE returning rows
+ *   - exec(sql, params?)       → DDL / commands with no result set
+ *   - insert(table, rows)      → batch INSERT (the one write pattern ClickHouse is built for)
  *   - hasTable(name) / columnInfo(name) → introspection for the migration engine
  *
  * Marked with `_odacDialect = 'clickhouse'` so Database.js, Migration and WriteBuffer can
  * branch away from their SQL/Knex code paths. The client is created lazily on first use so
  * merely constructing the adapter (e.g. in tests) never opens a socket.
+ *
+ * Parameters use ClickHouse's native server-side binding: typed `{name:Type}` placeholders in
+ * the SQL and a plain object of values, sent as `query_params`. The server parses each value as
+ * its declared type, so values never become SQL text.
  */
 class ClickHouseAdapter {
   /**
@@ -82,31 +86,36 @@ class ClickHouseAdapter {
 
   /**
    * Runs any SQL statement, auto-routing reads to query() and everything else to exec().
-   * Mirrors the `knex.raw()` entry point used across ODAC (connection test, seeds, tracking).
+   * Mirrors the `knex.raw(sql, bindings)` entry point used across ODAC (connection test, seeds,
+   * tracking). Bind values with typed placeholders:
+   *   raw('SELECT count() AS n FROM hits WHERE site = {site:String} AND t >= {from:DateTime64(3)}', {site, from})
    * @param {string} sql
+   * @param {Object<string, *>} [params] - Values for the `{name:Type}` placeholders
    * @returns {Promise<Array<object>|void>} Rows for reads; undefined for commands
    */
-  async raw(sql) {
-    return this._isRead(sql) ? this.query(sql) : this.exec(sql)
+  async raw(sql, params) {
+    return this._isRead(sql) ? this.query(sql, params) : this.exec(sql, params)
   }
 
   /**
    * Executes a read query and returns rows as plain objects.
    * @param {string} sql
+   * @param {Object<string, *>} [params] - Values for the `{name:Type}` placeholders
    * @returns {Promise<Array<object>>}
    */
-  async query(sql) {
-    const resultSet = await this._conn().query({query: sql, format: 'JSONEachRow'})
+  async query(sql, params) {
+    const resultSet = await this._conn().query({query: sql, format: 'JSONEachRow', ...bindParams(params)})
     return resultSet.json()
   }
 
   /**
    * Executes a DDL statement or command with no result set.
    * @param {string} sql
+   * @param {Object<string, *>} [params] - Values for the `{name:Type}` placeholders
    * @returns {Promise<void>}
    */
-  async exec(sql) {
-    await this._conn().command({query: sql})
+  async exec(sql, params) {
+    await this._conn().command({query: sql, ...bindParams(params)})
   }
 
   /**
@@ -176,6 +185,33 @@ class ClickHouseAdapter {
   }
 }
 
+// ClickHouse sends each value as an HTTP `param_<name>` field; the server accepts only these names.
+const PARAM_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+/**
+ * Validates bind parameters and shapes them for @clickhouse/client.
+ * Why: a positional array (Knex `?` style) or a mistyped name would otherwise reach the server
+ * as an unset substitution, or silently be ignored. Failing here names the fix.
+ * @param {Object<string, *>|undefined|null} params
+ * @returns {{query_params?: Object<string, *>}}
+ */
+function bindParams(params) {
+  if (params === undefined || params === null) return {}
+  const proto = typeof params === 'object' ? Object.getPrototypeOf(params) : undefined
+  if (proto !== Object.prototype && proto !== null) {
+    throw new TypeError(
+      'ODAC ClickHouse: parameters must be a plain object for typed placeholders, e.g. ' +
+        "raw('SELECT * FROM t WHERE id = {id:UInt64}', {id: 42}). Positional ? bindings are not supported."
+    )
+  }
+  const names = Object.keys(params)
+  if (names.length === 0) return {}
+  for (const name of names) {
+    if (!PARAM_NAME.test(name)) throw new TypeError(`ODAC ClickHouse: invalid parameter name ${JSON.stringify(name)}.`)
+  }
+  return {query_params: params}
+}
+
 /**
  * Local single-quote literal helper for introspection queries (adapter-internal).
  * @param {string} value
@@ -186,3 +222,4 @@ function literal(value) {
 }
 
 module.exports = ClickHouseAdapter
+module.exports.bindParams = bindParams

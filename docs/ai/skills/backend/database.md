@@ -310,6 +310,13 @@ const some  = await Odac.DB.analytics.events.whereIn('user_id', [1, 2, 3])
 // Raw SQL escape hatch (connection- or table-scoped)
 await Odac.DB.analytics.raw('SELECT ... FROM events GROUP BY ...')
 await Odac.DB.analytics.events.query('SELECT * FROM events LIMIT 100')
+
+// Bind values with typed {name:Type} placeholders + a plain object (server-side query_params)
+await Odac.DB.analytics.raw(
+  'SELECT count() AS n FROM events WHERE site = {site:String} AND t >= {from:DateTime64(3)} AND id IN {ids:Array(UInt64)}',
+  {site, from, ids}
+)
+await Odac.DB.analytics.raw('ALTER TABLE events DELETE WHERE site = {site:String}', {site})
 ```
 
 Builder methods: `select`, `where` (object / `col,val` / `col,op,val` / `IS NULL`), `whereIn`,
@@ -320,7 +327,8 @@ Builder methods: `select`, `where` (object / `col,val` / `col,op,val` / `IS NULL
 2. **No `.cache()`** on ClickHouse — OLTP feature only.
 3. **`buffer` = insert only** — `increment`/`update` are not exposed for ClickHouse connections.
 4. **Schema-first still applies** — define CH tables in `schema/<conn>/*.js` with `engine`/`orderBy`. See migrations.md.
-5. **Time-series downsampling** — for metrics/log tables that must shrink over time, use the `rollup` schema field (auto-tiered `TTL … GROUP BY` that keeps recent data fine-grained and buckets old data). Store `sum` + the injected `samples` column and read means as `sum(x) / sum(samples)` — never aggregate `avg`. See migrations.md → ClickHouse Schema.
+5. **Bind, never interpolate** — `raw(sql, params)` / `query(sql, params)` / `exec(sql, params)` take a plain object for `{name:Type}` placeholders. Never splice values into SQL or hand-roll an escaping `bind()` helper. Positional `?` arrays throw. Identifiers cannot be bound: allowlist them in code.
+6. **Time-series downsampling** — for metrics/log tables that must shrink over time, use the `rollup` schema field (auto-tiered `TTL … GROUP BY` that keeps recent data fine-grained and buckets old data). Store `sum` + the injected `samples` column and read means as `sum(x) / sum(samples)` — never aggregate `avg`. See migrations.md → ClickHouse Schema.
 
 ## Migration Awareness
 1.  **Schema-First**: Structural DB changes must be defined in `schema/*.js`.

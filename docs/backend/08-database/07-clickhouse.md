@@ -302,6 +302,36 @@ const rows = await Odac.DB.analytics.raw(
 const recent = await Odac.DB.analytics.events.query('SELECT * FROM events ORDER BY created_at DESC LIMIT 100')
 ```
 
+### Bind parameters
+
+Never build raw SQL by concatenating values. `raw`, `query` and `exec` take a second argument: an
+object of values for ClickHouse's typed `{name:Type}` placeholders. The values travel separately
+from the SQL (`query_params`) and the server parses each one as its declared type, so a value can
+never change the statement.
+
+```javascript
+const rows = await Odac.DB.analytics.raw(
+  `SELECT path, count() AS c
+     FROM events
+    WHERE site = {site:String}
+      AND created_at >= {from:DateTime64(3)}
+      AND country IN {countries:Array(String)}
+    GROUP BY path ORDER BY c DESC LIMIT {limit:UInt32}`,
+  {site, from: new Date(Date.now() - 86400000), countries: ['TR', 'DE'], limit: 10}
+)
+
+// Commands bind the same way
+await Odac.DB.analytics.raw('ALTER TABLE events DELETE WHERE site = {site:String}', {site})
+```
+
+- Placeholders are named and typed: `{id:UInt64}`, `{day:Date}`, `{at:DateTime64(3)}`,
+  `{ids:Array(String)}`, `{v:Nullable(String)}`. A name may be used more than once.
+- Pass a plain object. Positional `?` bindings (Knex style) are not supported on ClickHouse and an
+  array is rejected with a `TypeError`, as is a name outside `[A-Za-z_][A-Za-z0-9_]*`.
+- A `Date` is sent as an exact instant (milliseconds kept); `null` binds as `NULL` for `Nullable` types.
+- Identifiers (table and column names) cannot be bound. Take them from a fixed allowlist in code.
+- Calling `raw(sql)` with no second argument works exactly as before.
+
 > **Reads only.** The builder has no `update`/`delete` — ClickHouse has no cheap row-level
 > mutations. Model changes as new inserts (with an aggregating engine where appropriate).
 
@@ -315,7 +345,7 @@ anti-patterns:
 | ------- | ---------- |
 | Batch `insert` (single/array) + schema `create`/`add column` | ✅ Supported |
 | Fluent `select`/`where`/`groupBy`/`orderBy`/`limit`/`first`/`count` | ✅ Supported |
-| Raw / analytical reads | ✅ Supported |
+| Raw / analytical reads, typed bind parameters | ✅ Supported |
 | Write-behind `buffer.insert` | ✅ Supported |
 | Table- & column-level `ttl` at `CREATE TABLE` | ✅ Supported (MergeTree family) |
 | `rollup` DSL → multi-tier `TTL … GROUP BY` downsampling | ✅ Compiles to `orderBy` + `ttl` (MergeTree family) |

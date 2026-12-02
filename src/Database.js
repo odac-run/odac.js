@@ -423,8 +423,8 @@ const buildQueryBuilder = (knexInstance, tableName) => {
  *   Odac.DB.analytics.events.buffer.insert(row)                  — write-behind batched insert
  *   Odac.DB.analytics.events.select('path','count() AS c').groupBy('path')  — fluent read
  *   Odac.DB.analytics.events.where({user_id: 42}).first()        — fluent read → single row
- *   Odac.DB.analytics.events.query('SELECT ...')                 — table-scoped raw read
- *   Odac.DB.analytics.raw('SELECT ...')                          — connection-level raw
+ *   Odac.DB.analytics.events.query('SELECT ...', params)         — table-scoped raw read
+ *   Odac.DB.analytics.raw('SELECT ... {id:UInt64}', {id})        — connection-level raw
  * @param {object} adapter - ClickHouseAdapter instance
  * @param {string} tableName - Target table
  * @returns {ClickHouseQuery} Fluent read builder augmented with write/raw helpers
@@ -437,8 +437,8 @@ const buildClickHouseTable = (adapter, tableName) => {
 
   // Batch insert accepts a single object or an array for DX parity with the SQL path.
   query.insert = rows => adapter.insert(tableName, Array.isArray(rows) ? rows : [rows])
-  query.raw = sql => adapter.raw(sql)
-  query.query = sql => adapter.query(sql)
+  query.raw = (sql, params) => adapter.raw(sql, params)
+  query.query = (sql, params) => adapter.query(sql, params)
   query.buffer = {
     insert: row => writeBuffer.insert(connectionKey, tableName, row),
     flush: () => writeBuffer.flush(connectionKey, tableName),
@@ -457,7 +457,7 @@ const buildClickHouseTable = (adapter, tableName) => {
  * @returns {*}
  */
 const clickhouseProxyGet = (adapter, prop) => {
-  if (prop === 'run') return sql => adapter.raw(sql)
+  if (prop === 'run') return (sql, params) => adapter.raw(sql, params)
   if (prop === 'table') return tableName => buildClickHouseTable(adapter, tableName)
 
   if (typeof adapter[prop] === 'function') return adapter[prop].bind(adapter)
