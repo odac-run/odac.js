@@ -278,14 +278,14 @@ const buildQueryBuilder = (knexInstance, tableName) => {
   const connectionKey = knexInstance._odacConnectionKey || 'default'
 
   // Write-Behind Cache: Odac.DB.posts.buffer.where(id).update({...}) / .increment('col') / .get('col')
-  //                     Odac.DB.posts.buffer.insert(row) / .flush()
+  //                     Odac.DB.posts.buffer.insert(row | [...rows]) / .flush()
   qb.buffer = {
     where: where => ({
       update: data => writeBuffer.update(connectionKey, prop, where, data),
       increment: (column, delta = 1) => writeBuffer.increment(connectionKey, prop, where, column, delta),
       get: column => writeBuffer.get(connectionKey, prop, where, column)
     }),
-    insert: row => writeBuffer.insert(connectionKey, prop, row),
+    insert: rows => writeBuffer.insert(connectionKey, prop, rows),
     flush: () => writeBuffer.flush(connectionKey, prop),
     deadLetters: () => writeBuffer.deadLetters(connectionKey, prop),
     clearDeadLetters: () => writeBuffer.clearDeadLetters(connectionKey, prop)
@@ -420,7 +420,7 @@ const buildQueryBuilder = (knexInstance, tableName) => {
  * .cache() are intentionally absent — they are OLTP-only.
  *
  *   Odac.DB.analytics.events.insert(row | [...rows])              — batch insert (single or array)
- *   Odac.DB.analytics.events.buffer.insert(row)                  — write-behind batched insert
+ *   Odac.DB.analytics.events.buffer.insert(row | [...rows])      — write-behind batched insert
  *   Odac.DB.analytics.events.select('path','count() AS c').groupBy('path')  — fluent read
  *   Odac.DB.analytics.events.where({user_id: 42}).first()        — fluent read → single row
  *   Odac.DB.analytics.events.where({site}).stream()              — fluent read → row iterator
@@ -442,7 +442,7 @@ const buildClickHouseTable = (adapter, tableName) => {
   query.raw = (sql, params) => adapter.raw(sql, params)
   query.query = (sql, params) => adapter.query(sql, params)
   query.buffer = {
-    insert: row => writeBuffer.insert(connectionKey, tableName, row),
+    insert: rows => writeBuffer.insert(connectionKey, tableName, rows),
     flush: () => writeBuffer.flush(connectionKey, tableName),
     deadLetters: () => writeBuffer.deadLetters(connectionKey, tableName),
     clearDeadLetters: () => writeBuffer.clearDeadLetters(connectionKey, tableName)

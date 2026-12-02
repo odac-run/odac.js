@@ -254,6 +254,7 @@ await Odac.DB.analytics.events.insert([{ event: 'login', user_id: 42 }])
 
 // Write-behind buffered insert — coalesced into batches (ideal for high-frequency events)
 Odac.DB.analytics.events.buffer.insert({ event: 'pageview', path: '/home' })
+Odac.DB.analytics.events.buffer.insert([{ event: 'a' }, { event: 'b' }])   // many rows: one call
 await Odac.DB.analytics.events.buffer.flush()   // force flush
 ```
 
@@ -382,7 +383,7 @@ anti-patterns:
 | Fluent `select`/`where`/`groupBy`/`orderBy`/`limit`/`first`/`count` | ✅ Supported |
 | Raw / analytical reads, typed bind parameters | ✅ Supported |
 | Streaming reads (`stream()`, async iterator) | ✅ Supported |
-| Write-behind `buffer.insert` | ✅ Supported |
+| Write-behind `buffer.insert` (single row or array) | ✅ Supported |
 | Table- & column-level `ttl` at `CREATE TABLE` | ✅ Supported (MergeTree family) |
 | `rollup` DSL → multi-tier `TTL … GROUP BY` downsampling | ✅ Compiles to `orderBy` + `ttl` (MergeTree family) |
 | Table-level TTL auto-sync (`MODIFY TTL` / `REMOVE TTL`) | ✅ Diffed vs last-applied expression |

@@ -245,6 +245,8 @@ await Odac.DB.users.buffer.where(userId).update({last_ip: req.ip})
 Rows accumulate in memory; flushed in chunks of 1000. Auto-flushes when `maxQueueSize` is reached. Past `maxQueueLength` (default 10 × `maxQueueSize`, `0` = no cap) `buffer.insert()` writes directly to the DB and **rejects** on failure — handle the error like a normal insert.
 ```javascript
 await Odac.DB.activity_log.buffer.insert({user_id: userId, action: 'page_view', meta: url})
+// Many rows at once: pass the array (same semantics, one IPC push per 1000 rows). Never loop single calls.
+await Odac.DB.activity_log.buffer.insert(rows)
 ```
 Rows the DB keeps rejecting (after `maxInsertAttempts` flush cycles) move to a dead-letter list capped at `maxDeadLetters` per table (default 1000, oldest dropped with a WARN log; `0` = no cap). Inspect with `buffer.deadLetters()`; remove after handling with `buffer.clearDeadLetters()` (atomic, returns the removed `{row, error, at}` entries).
 
@@ -295,6 +297,7 @@ await Odac.DB.analytics.events.insert([{event: 'a'}, {event: 'b'}])
 
 // Write-behind buffered insert (coalesced into batches — ideal for high-frequency events)
 Odac.DB.analytics.events.buffer.insert({event: 'pageview', path: '/home'})
+Odac.DB.analytics.events.buffer.insert([{event: 'a'}, {event: 'b'}])   // array: one call, not a loop
 await Odac.DB.analytics.events.buffer.flush()
 
 // Fluent SELECT builder (compiles to ClickHouse SQL; identifiers quoted, values escaped)
