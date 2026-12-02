@@ -1,3 +1,20 @@
+### ✨ What's New
+
+- **buffer:** accept an array of rows in buffer.insert()
+- **clickhouse:** bind raw/query/exec parameters server-side
+- **clickhouse:** stream read results row by row
+- **request:** add rawBody method for accessing unmodified request body
+
+### 🛠️ Fixes & Improvements
+
+- **migration:** stop re-applying unchanged indexes and columns on every start
+
+
+
+---
+
+Powered by [⚡ ODAC](https://odac.run)
+
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
