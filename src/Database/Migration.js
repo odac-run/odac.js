@@ -10,6 +10,9 @@ const clickhouse = require('./ClickHouse')
 const LOCK_TTL_MS = 2 * 60 * 1000
 const LOCK_WAIT_MS = 5 * 60 * 1000
 const LOCK_POLL_MS = 500
+const PG_CLIENTS = new Set(['pg', 'postgres', 'postgresql'])
+// PostgreSQL clips longer identifiers (NAMEDATALEN - 1).
+const PG_IDENTIFIER_BYTES = 63
 
 /**
  * ODAC Migration Engine — "Schema-First with Auto-Diff"
@@ -417,11 +420,13 @@ class Migration {
    */
   async _introspectColumns(knex, tableName) {
     const info = await knex(tableName).columnInfo()
+    const rawTypes = PG_CLIENTS.has(this._dialect(knex)) ? await this._introspectRawTypesPG(knex, tableName) : {}
     const columns = {}
 
     for (const [colName, meta] of Object.entries(info)) {
       columns[colName] = {
         type: meta.type,
+        rawType: rawTypes[colName] || null,
         maxLength: meta.maxLength,
         nullable: meta.nullable,
         defaultValue: meta.defaultValue
@@ -429,6 +434,36 @@ class Migration {
     }
 
     return columns
+  }
+
+  /**
+   * Reads the full declared type of every PostgreSQL column (`text[]`, `numeric(10,2)`).
+   * Why: Knex columnInfo() reports information_schema `data_type`, which is `ARRAY` for every
+   * array column and drops modifiers. A specificType column compared against that never matched
+   * its schema, so it was re-altered on every start. format_type() is the canonical spelling
+   * PostgreSQL itself prints.
+   * @param {object} knex - Knex connection instance
+   * @param {string} tableName - Table to introspect
+   * @returns {Promise<Object<string, string>>} Map of columnName -> declared type
+   */
+  async _introspectRawTypesPG(knex, tableName) {
+    const result = await knex.raw(
+      `
+      SELECT a.attname::text AS name, format_type(a.atttypid, a.atttypmod) AS type
+      FROM pg_attribute a
+      JOIN pg_class c ON c.oid = a.attrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relname = ?
+        AND n.nspname = current_schema()
+        AND a.attnum > 0
+        AND NOT a.attisdropped
+    `,
+      [tableName]
+    )
+
+    const types = {}
+    for (const row of result?.rows || []) types[row.name] = row.type
+    return types
   }
 
   /**
@@ -440,16 +475,41 @@ class Migration {
    */
   async _introspectIndexes(knex, tableName) {
     const client = knex.client.config.client
+    let indexes = []
 
     if (client === 'mysql2' || client === 'mysql') {
-      return this._introspectIndexesMySQL(knex, tableName)
-    } else if (client === 'pg') {
-      return this._introspectIndexesPG(knex, tableName)
+      indexes = await this._introspectIndexesMySQL(knex, tableName)
+    } else if (PG_CLIENTS.has(client)) {
+      indexes = await this._introspectIndexesPG(knex, tableName)
     } else if (client === 'sqlite3') {
-      return this._introspectIndexesSQLite(knex, tableName)
+      indexes = await this._introspectIndexesSQLite(knex, tableName)
     }
 
-    return []
+    const truncate = PG_CLIENTS.has(client)
+    for (const idx of indexes) {
+      idx.owned = this._isOdacName(idx.name, tableName, idx.columns, idx.unique ? 'unique' : 'index', truncate)
+    }
+    return indexes
+  }
+
+  /**
+   * Whether a database object carries the name ODAC (through Knex) gives the index, unique
+   * constraint or foreign key it creates for these columns.
+   * Why: the diff drops only what it owns. An index or constraint under any other name was
+   * created out of band (a migration file, raw SQL, a table that predates schema/), and the
+   * schema DSL cannot be the authority over it, so it is never treated as undeclared.
+   * @param {string} name - Introspected object name
+   * @param {string} tableName - Table the object belongs to
+   * @param {string[]} columns - Columns in key order
+   * @param {'index'|'unique'|'foreign'} type - Knex naming suffix
+   * @param {boolean} truncate - Whether the database clips identifiers to 63 bytes (PostgreSQL)
+   * @returns {boolean}
+   */
+  _isOdacName(name, tableName, columns, type, truncate) {
+    if (typeof name !== 'string' || !Array.isArray(columns) || columns.length === 0) return false
+    const derived = `${tableName.replace(/\.|-/g, '_')}_${columns.join('_')}_${type}`.toLowerCase()
+    if (name === derived) return true
+    return truncate && name === clipIdentifier(derived, PG_IDENTIFIER_BYTES)
   }
 
   async _introspectIndexesMySQL(knex, tableName) {
@@ -485,12 +545,20 @@ class Migration {
    * @returns {Promise<Array>} Normalized index list
    */
   async _introspectIndexesPG(knex, tableName) {
+    // attname is type `name`, and node-postgres has no parser for name[]: aggregated as is,
+    // the column list arrived as the string '{a,b}', every index read as column-less, and the
+    // diff re-added (and failed to drop) every index on every start. Casting to text yields a
+    // text[] the driver parses.
+    // Expression and partial indexes are skipped: the schema DSL cannot declare them, so they
+    // are never "undeclared" and the diff must not drop them (they come from migration files).
+    // A unique index that backs a UNIQUE constraint is flagged so a drop removes the constraint.
     const result = await knex.raw(
       `
       SELECT
         i.relname  AS index_name,
         ix.indisunique AS is_unique,
-        array_agg(a.attname ORDER BY a.attnum) AS columns
+        EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = ix.indexrelid AND c.contype = 'u') AS is_constraint,
+        array_agg(a.attname::text ORDER BY k.ord) AS columns
       FROM pg_index ix
       JOIN pg_class t ON t.oid = ix.indrelid
       JOIN pg_class i ON i.oid = ix.indexrelid
@@ -500,8 +568,9 @@ class Migration {
       WHERE t.relname = ?
         AND n.nspname = current_schema()
         AND ix.indisprimary = false
-        AND a.attnum > 0
-      GROUP BY i.relname, ix.indisunique
+        AND ix.indexprs IS NULL
+        AND ix.indpred IS NULL
+      GROUP BY i.relname, ix.indisunique, ix.indexrelid
     `,
       [tableName]
     )
@@ -509,7 +578,8 @@ class Migration {
     return result.rows.map(row => ({
       name: row.index_name,
       columns: Array.isArray(row.columns) ? row.columns : [],
-      unique: !!row.is_unique
+      unique: !!row.is_unique,
+      constraint: !!row.is_constraint
     }))
   }
 
@@ -553,7 +623,7 @@ class Migration {
     const client = knex.client.config.client
     const fks = {}
 
-    if (client === 'pg') {
+    if (PG_CLIENTS.has(client)) {
       const result = await knex.raw(
         `SELECT
            kcu.column_name,
@@ -617,6 +687,12 @@ class Migration {
           constraintName: null
         }
       }
+    }
+
+    const truncate = PG_CLIENTS.has(client)
+    for (const [column, fk] of Object.entries(fks)) {
+      // SQLite foreign keys are unnamed: nothing to tell apart, they stay schema-managed.
+      fk.owned = fk.constraintName === null || this._isOdacName(fk.constraintName, tableName, [column], 'foreign', truncate)
     }
 
     return fks
@@ -705,7 +781,8 @@ class Migration {
         // FK added to existing column
         ops.push({type: 'add_foreign_key', column: colName, definition: colDef})
       } else if (!desiredRef && currentFK) {
-        // FK removed from schema
+        // FK removed from schema. One ODAC did not create (foreign name) is left alone.
+        if (currentFK.owned === false) continue
         ops.push({type: 'drop_foreign_key', column: colName, constraintName: currentFK.constraintName})
       } else if (desiredRef && currentFK) {
         // FK exists — check if target table/column or actions changed
@@ -732,7 +809,9 @@ class Migration {
     }
 
     // Indexes to drop
+    // Indexes to drop: only those ODAC created. An index under a foreign name is out of band.
     for (const idx of currentIndexes) {
+      if (idx.owned === false) continue
       const sig = this._indexSignature(idx)
       if (!desiredIndexSignatures.has(sig)) {
         ops.push({type: 'drop_index', index: idx})
@@ -757,7 +836,7 @@ class Migration {
    */
   _isNarrowingAlter(desired, current) {
     if (desired.type === 'specificType') {
-      if ((desired.length || '').toLowerCase().trim() !== (current.type || '').toLowerCase().trim()) return true
+      if (this._specificTypeChanged(desired, current)) return true
     } else {
       const desiredType = desired.type === 'nanoid' ? 'string' : desired.type
       if (desiredType !== this._reverseMapType(current.type)) return true
@@ -771,9 +850,7 @@ class Migration {
     // specificType uses the raw DB type directly (def.length holds the actual PG type),
     // so compare against the raw introspected type instead of reverse-mapping.
     if (desired.type === 'specificType') {
-      const rawDesired = (desired.length || '').toLowerCase().trim()
-      const rawCurrent = (current.type || '').toLowerCase().trim()
-      if (rawDesired !== rawCurrent) return true
+      if (this._specificTypeChanged(desired, current)) return true
     } else {
       const desiredType = desired.type === 'nanoid' ? 'string' : desired.type
       const currentType = this._reverseMapType(current.type)
@@ -798,6 +875,21 @@ class Migration {
     if (desiredDefault !== currentDefault) return true
 
     return false
+  }
+
+  /**
+   * Whether a specificType column's declared type differs from the database.
+   * Why: the schema holds the raw type as written (`text[]`, `int4`, `timestamptz`) while the
+   * database reports its canonical spelling (`text[]`, `integer`, `timestamp with time zone`).
+   * Both sides go through the same canonicalization so an unchanged type never reads as changed.
+   * @param {object} desired - Column definition from schema file
+   * @param {object} current - Column metadata from introspection
+   * @returns {boolean}
+   */
+  _specificTypeChanged(desired, current) {
+    const want = canonicalSqlType(desired.length || desired.specificType || '')
+    const have = canonicalSqlType(current.rawType || current.type || '')
+    return want !== have
   }
 
   /**
@@ -1009,11 +1101,16 @@ class Migration {
           }
         })
       } else if (op.type === 'drop_index') {
+        // Drop by the introspected name: an index created out of band, or under a different
+        // naming scheme, does not carry the name Knex would derive from its columns. Only a
+        // unique index backing a constraint needs DROP CONSTRAINT; a bare unique index is an index.
+        const {columns, name, unique, constraint} = op.index
+        const asConstraint = unique && (constraint === undefined || constraint === true)
         await knex.schema.alterTable(tableName, table => {
-          if (op.index.unique) {
-            table.dropUnique(op.index.columns)
+          if (asConstraint) {
+            table.dropUnique(columns, name)
           } else {
-            table.dropIndex(op.index.columns)
+            table.dropIndex(columns, name)
           }
         })
       }
@@ -1071,8 +1168,11 @@ class Migration {
           if (op.definition.onUpdate) fk.onUpdate(op.definition.onUpdate)
         })
       } else if (op.type === 'drop_foreign_key') {
+        // The introspected constraint name wins: PostgreSQL names an inline REFERENCES
+        // `<table>_<column>_fkey`, not the `<table>_<column>_foreign` Knex derives, and the
+        // derived name never matched, so the drop failed (silently) on every start.
         await knex.schema.alterTable(tableName, table => {
-          table.dropForeign(op.column)
+          table.dropForeign(op.column, op.constraintName || undefined)
         })
       }
     } catch (e) {
@@ -2034,4 +2134,91 @@ class Migration {
   }
 }
 
+/**
+ * Clips an identifier to `max` bytes on a character boundary, as PostgreSQL does with names
+ * longer than NAMEDATALEN - 1.
+ * @param {string} name
+ * @param {number} max
+ * @returns {string}
+ */
+function clipIdentifier(name, max) {
+  if (Buffer.byteLength(name) <= max) return name
+  let out = ''
+  for (const ch of name) {
+    if (Buffer.byteLength(out + ch) > max) break
+    out += ch
+  }
+  return out
+}
+
+// PostgreSQL type aliases mapped to the spelling format_type() prints (PostgreSQL docs, Table 8.1).
+const SQL_TYPE_ALIASES = {
+  int: 'integer',
+  int4: 'integer',
+  serial: 'integer',
+  serial4: 'integer',
+  int2: 'smallint',
+  smallserial: 'smallint',
+  serial2: 'smallint',
+  int8: 'bigint',
+  bigserial: 'bigint',
+  serial8: 'bigint',
+  float: 'double precision',
+  float8: 'double precision',
+  float4: 'real',
+  bool: 'boolean',
+  varchar: 'character varying',
+  char: 'character',
+  bpchar: 'character',
+  varbit: 'bit varying',
+  decimal: 'numeric',
+  timestamptz: 'timestamp with time zone',
+  timestamp: 'timestamp without time zone',
+  timetz: 'time with time zone',
+  time: 'time without time zone'
+}
+
+/**
+ * Canonicalizes a SQL type string for comparison: lower case, single spaces, no spaces around
+ * modifiers, PostgreSQL aliases resolved, any array suffix (`[3][3]`, `ARRAY`) collapsed to `[]`
+ * (PostgreSQL enforces neither bounds nor dimensions and format_type() never prints them).
+ * Why: the schema and the catalog spell the same type differently; comparing them raw made the
+ * migration re-alter unchanged columns on every start.
+ * @param {string} type
+ * @returns {string}
+ */
+function canonicalSqlType(type) {
+  let t = String(type || '')
+    .toLowerCase()
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/\s*\(\s*/g, '(')
+    .replace(/\s*\)/g, ')')
+    .replace(/\s*,\s*/g, ', ')
+    .replace(/\s*\[\s*(\d*)\s*\]/g, '[$1]')
+
+  // PostgreSQL tracks neither array bounds nor the number of dimensions: int[3][3] is integer[].
+  let dims = ''
+  const array = t.match(/ array(\[\d*\])?$/) || t.match(/(\[\d*\])+$/)
+  if (array) {
+    dims = '[]'
+    t = t.slice(0, -array[0].length)
+  }
+
+  // timestamp(3) with time zone, time without time zone, timestamptz(3), ...
+  const temporal = t.match(/^(timestamptz|timetz|timestamp|time)(\(\d+\))?(?: (with|without) time zone)?$/)
+  if (temporal) {
+    const [, base, precision = '', zone] = temporal
+    const zoned = zone ? zone === 'with' : base.endsWith('tz')
+    const word = base.startsWith('timestamp') ? 'timestamp' : 'time'
+    return `${word}${precision} ${zoned ? 'with' : 'without'} time zone${dims}`
+  }
+
+  const m = t.match(/^([a-z_][a-z0-9_ ]*?)(\(.*\))?$/)
+  if (!m) return t + dims
+  const base = SQL_TYPE_ALIASES[m[1]] || m[1]
+  return `${base}${m[2] || ''}${dims}`
+}
+
 module.exports = new Migration()
+module.exports.canonicalSqlType = canonicalSqlType
