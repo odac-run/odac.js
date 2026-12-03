@@ -46,7 +46,7 @@ ODAC uses a **server-driven part diffing** system during AJAX navigation. Unders
 | Part view path unchanged | Skipped — not re-rendered, DOM untouched |
 | Part view path changed | Re-rendered and DOM updated |
 | Part removed on new page | DOM element content cleared |
-| Skeleton changed | Full page reload |
+| Skeleton changed | No part rendered: answers `{skeletonChanged: true}` without `X-Odac-Page`, uncached; the browser reloads the full document |
 | `content` part | **Always** re-rendered (URL-dependent by nature) |
 
 ### Force-refresh a part

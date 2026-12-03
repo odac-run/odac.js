@@ -133,6 +133,11 @@ class View {
 
     // Handle AJAX load requests
     if (this.#odac.Request.isAjaxLoad === true && this.#odac.Request.ajaxLoad && this.#odac.Request.ajaxLoad.length > 0) {
+      // The browser holds another skeleton: odac.js reloads the whole document on this answer,
+      // so no part is rendered for it and it is not marked as a navigation (no X-Odac-Page).
+      const clientSkeleton = this.#odac.Request.clientSkeleton
+      if (clientSkeleton && clientSkeleton !== (this.#part.skeleton || 'main')) return this.#skeletonChanged(served)
+
       let output = {}
       let variables = {}
 
@@ -208,11 +213,11 @@ class View {
         }
       }
 
-      const currentSkeleton = this.#part.skeleton || 'main'
-      const clientSkeleton = this.#odac.Request.clientSkeleton
-      const skeletonChanged = clientSkeleton && clientSkeleton !== currentSkeleton
-
       this.#odac.Request.header('Content-Type', 'application/json')
+      // Contract: X-Odac-Page is present on an ajaxload response only when it is a rendered
+      // navigation the browser applies in place. External tools rely on it (the ODAC agent's
+      // analytics counts such a response as a pageview), so it must never be set on an answer
+      // that makes the browser load the full document, which is counted on its own.
       this.#odac.Request.header('X-Odac-Page', this.#odac.Request.page || '')
       this.#languageHeaders(served, ['X-Odac', 'X-Odac-Lang'])
 
@@ -226,7 +231,7 @@ class View {
         variables: variables,
         data: this.#odac.Request.sharedData,
         title: title,
-        skeletonChanged: skeletonChanged
+        skeletonChanged: false
       }
       if (served) response.document = {lang: served.lang, dir: served.dir}
       const stacks = Component.stackItems(this.#state)
@@ -275,6 +280,25 @@ class View {
     this.#languageHeaders(served, [])
     this.#odac.Request.header('Content-Type', 'text/html; charset=utf-8')
     this.#odac.Request.end(result)
+  }
+
+  /**
+   * Answers an AJAX navigation whose target page uses another skeleton than the browser's.
+   *
+   * Why: odac.js reads only `skeletonChanged` from this answer and then loads the full document,
+   * so rendering the parts would be wasted work. X-Odac-Page is left out on purpose: it marks a
+   * navigation applied in place, and the full load that follows is the one that counts. The
+   * answer depends on the requester's X-Odac-Skeleton, so a shared cache must never store it.
+   *
+   * @param {{lang: string, dir: string, varies: boolean}|null} served Served language, if any.
+   */
+  #skeletonChanged(served) {
+    const Request = this.#odac.Request
+    Request.header('X-ODAC-Cache', null)
+    Request.header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0')
+    Request.header('Content-Type', 'application/json')
+    this.#languageHeaders(served, ['X-Odac'])
+    Request.end({skeletonChanged: true})
   }
 
   /**

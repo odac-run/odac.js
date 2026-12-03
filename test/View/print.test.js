@@ -3,6 +3,7 @@ const fsSync = require('fs')
 const os = require('os')
 const path = require('path')
 const View = require('../../src/View')
+const Template = require('../../src/View/Template')
 
 describe('View.print()', () => {
   let view
@@ -69,6 +70,65 @@ describe('View.print()', () => {
       expect(payload.title).toBe('Dynamic Title')
     })
   })
+  describe('navigation across skeletons', () => {
+    const headers = () => Object.fromEntries(mockOdac.Request.header.mock.calls.filter(call => call.length === 2))
+    // Compiled views are cached by path for the process; every test gets its own.
+    let seq = 0
+
+    const navigate = async (clientSkeleton, skeleton) => {
+      const name = `skelnav${++seq}`
+      await fs.mkdir(path.join(global.__dir, 'view/content'), {recursive: true})
+      await fs.mkdir(path.join(global.__dir, 'view/header'), {recursive: true})
+      await fs.writeFile(path.join(global.__dir, `view/content/${name}.html`), '<title>Nav</title><p>content</p>')
+      await fs.writeFile(path.join(global.__dir, `view/header/${name}.html`), '<nav>header</nav>')
+      mockOdac.Request.isAjaxLoad = true
+      mockOdac.Request.ajaxLoad = ['header', 'content']
+      mockOdac.Request.clientSkeleton = clientSkeleton
+      mockOdac.Request.sharedData = {user: 'x'}
+      mockOdac.Request.page = 'nav_page'
+      if (skeleton) view.skeleton(skeleton)
+      view.set({header: name, content: name})
+      await view.print()
+      return mockOdac.Request.end.mock.calls[0][0]
+    }
+
+    it('marks a navigation within the same skeleton with X-Odac-Page and renders its parts', async () => {
+      const payload = await navigate('main')
+      expect(headers()['X-Odac-Page']).toBe('nav_page')
+      expect(headers()['Content-Type']).toBe('application/json')
+      expect(payload.skeletonChanged).toBe(false)
+      expect(payload.output.content).toContain('<p>content</p>')
+      expect(payload.output.header).toContain('<nav>header</nav>')
+      expect(payload.title).toBe('Nav')
+      expect(payload.data).toEqual({user: 'x'})
+    })
+
+    it('treats a browser that reports no skeleton as a navigation in place', async () => {
+      const payload = await navigate('', 'admin')
+      expect(headers()['X-Odac-Page']).toBe('nav_page')
+      expect(payload.output.content).toContain('<p>content</p>')
+    })
+
+    it('answers a skeleton change without X-Odac-Page and without rendering any part', async () => {
+      const load = jest.spyOn(Template, 'load')
+      const payload = await navigate('main', 'admin')
+      expect(payload).toEqual({skeletonChanged: true})
+      expect(mockOdac.Request.header).not.toHaveBeenCalledWith('X-Odac-Page', expect.anything())
+      expect(headers()['Content-Type']).toBe('application/json')
+      expect(load).not.toHaveBeenCalled()
+      expect(mockOdac.Request.end).toHaveBeenCalledTimes(1)
+    })
+
+    it('keeps a skeleton change out of shared caches and still labels its language', async () => {
+      mockOdac.Lang.served = jest.fn(async () => ({lang: 'tr', dir: 'ltr', varies: true}))
+      await navigate('admin')
+      expect(mockOdac.Request.header).toHaveBeenCalledWith('X-ODAC-Cache', null)
+      expect(headers()['Cache-Control']).toBe('no-store, no-cache, must-revalidate, max-age=0')
+      expect(headers()['Content-Language']).toBe('tr')
+      expect(headers().Vary).toBe('X-Odac, Accept-Language')
+    })
+  })
+
   describe('browser translations', () => {
     const payload = {lang: 'tr', v: 'abc123', t: {Hello: 'Merhaba </script><script>alert(1)</script>'}}
 
