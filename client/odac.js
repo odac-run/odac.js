@@ -906,10 +906,11 @@ if (typeof window !== 'undefined') {
             dataType: 'json',
             headers: {'X-Odac': 'token', 'X-Odac-Client': this.client()},
             success: data => {
-              if (data && data.token) this.#token.hash.push(data.token)
-              resolve()
+              const got = Boolean(data && data.token)
+              if (got) this.#token.hash.push(data.token)
+              resolve(got)
             },
-            error: () => resolve()
+            error: () => resolve(false)
           })
         })
         // Cleared after assignment: a request that completes synchronously must not leave a
@@ -938,7 +939,9 @@ if (typeof window !== 'undefined') {
      */
     async tokenAsync() {
       this.#listenForTokens()
-      if (!this.#token.hash.filter(n => n).length) await this.#requestToken()
+      while (!this.#token.hash.some(Boolean)) {
+        if (!(await this.#requestToken())) break
+      }
       return this.#takeToken()
     }
 
