@@ -177,6 +177,25 @@ await Odac.Ipc.rpush('jobs', {type: 'sms'}, {type: 'push'})  // → 3
 const pending = await Odac.Ipc.lrange('jobs', 0, -1)
 ```
 
+#### Processing a list without losing items
+
+A consumer that removes items before handling them holds the only copy: if it crashes, or a call that puts some back fails, they are gone. `lclaim` / `lsettle` keep the items in the list until the outcome is stored:
+
+```javascript
+const owner = crypto.randomUUID()
+const jobs = await Odac.Ipc.lclaim('jobs', 'jobs:claim', owner) // head of the list; items stay in it
+
+const retry = []
+for (const job of jobs) if (!(await run(job))) retry.push(job)
+
+// One atomic step: drop the claimed items, append the outcome, release the claim.
+await Odac.Ipc.lsettle('jobs', 'jobs:claim', owner, {jobs: retry})
+```
+
+- Items appended after `lclaim` are not part of the claim.
+- A claim left by a consumer that stopped is **taken over** by the next `lclaim`: the same items are returned, and the old owner's `lsettle` resolves to `false` without changing anything. Processing is therefore at-least-once: an item handled just before a crash is handled again.
+- Run one consumer per list at a time (hold a `lock`); a second consumer takes the first one's claim over.
+
 ---
 
 ### Sets
@@ -240,6 +259,8 @@ try {
 | `hgetall(key)` | Retrieve all fields of a hash map |
 | `rpush(key, ...items)` | Append items to a list |
 | `lrange(key, start, stop)` | Read a range of list items |
+| `lclaim(key, claimKey, owner)` | Claim the head of a list for processing without removing it; takes over an earlier claim |
+| `lsettle(key, claimKey, owner, pushes?)` | Atomically remove the claimed items, append `pushes` (`{listKey: items}`) and release the claim; `false` if the claim was taken over |
 | `ltrim(key, start, stop)` | Keep only a range of list items; `ltrim(key, -n, -1)` keeps the newest `n` |
 | `sadd(key, ...members)` | Add members to a set |
 | `smembers(key)` | Get all members of a set |

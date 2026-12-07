@@ -242,7 +242,7 @@ await Odac.DB.users.buffer.where(userId).update({last_ip: req.ip})
 ```
 
 ### 3. Batch Insert (Queue)
-Rows accumulate in memory; flushed in chunks of 1000. Auto-flushes when `maxQueueSize` is reached. Past `maxQueueLength` (default 10 × `maxQueueSize`, `0` = no cap) `buffer.insert()` writes directly to the DB and **rejects** on failure — handle the error like a normal insert.
+Rows accumulate in memory; flushed in chunks of 1000. Auto-flushes when `maxQueueSize` is reached (under the flush lock). Rows stay in the queue under a claim until the flush stores their outcome atomically, so a crash loses none — but delivery is at-least-once: a row inserted just before a crash is inserted again (use a unique key if duplicates matter). Past `maxQueueLength` (default 10 × `maxQueueSize`, `0` = no cap) `buffer.insert()` writes directly to the DB and **rejects** on failure — handle the error like a normal insert.
 ```javascript
 await Odac.DB.activity_log.buffer.insert({user_id: userId, action: 'page_view', meta: url})
 // Many rows at once: pass the array (same semantics, one IPC push per 1000 rows). Never loop single calls.

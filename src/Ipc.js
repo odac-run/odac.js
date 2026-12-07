@@ -45,6 +45,35 @@ const GIVE_BACK =
   "if redis.call('DECR', KEYS[1]) <= 0 then redis.call('DEL', KEYS[1], KEYS[2]) end " +
   'return 1'
 
+// lclaim(): KEYS = list, claim hash; ARGV = owner. Claims the list's current head (or the head
+// an earlier claim named, taking it over) and returns it; the items stay in the list.
+const LCLAIM =
+  "local len = redis.call('LLEN', KEYS[1]) " +
+  "local n = tonumber(redis.call('HGET', KEYS[2], 'n') or '-1') " +
+  'if n < 0 then n = len elseif n > len then n = len end ' +
+  "if n == 0 then redis.call('DEL', KEYS[2]) return {} end " +
+  "redis.call('HSET', KEYS[2], 'owner', ARGV[1], 'n', n) " +
+  "return redis.call('LRANGE', KEYS[1], 0, n - 1)"
+
+// lsettle(): KEYS = list, claim hash, push targets...; ARGV = owner, one item count per target,
+// then the items of every target in order. Removes the claimed head, appends the items and
+// releases the claim, only while the claim is still the owner's. Items go in slices of 1000:
+// unpack() of a large table overflows the Lua stack.
+const LSETTLE =
+  "if redis.call('HGET', KEYS[2], 'owner') ~= ARGV[1] then return 0 end " +
+  "redis.call('LTRIM', KEYS[1], tonumber(redis.call('HGET', KEYS[2], 'n')), -1) " +
+  "redis.call('DEL', KEYS[2]) " +
+  'local pos = #KEYS ' +
+  'for i = 3, #KEYS do ' +
+  'local count = tonumber(ARGV[i - 1]) ' +
+  'local j = 0 ' +
+  'while j < count do ' +
+  'local last = math.min(j + 1000, count) ' +
+  "redis.call('RPUSH', KEYS[i], unpack(ARGV, pos + j, pos + last - 1)) " +
+  'j = last end ' +
+  'pos = pos + count end ' +
+  'return 1'
+
 // Redis key holding the id of a take() counter's current window.
 const windowKey = key => `${key}:w`
 
@@ -323,6 +352,56 @@ class Ipc extends EventEmitter {
       return raw.map(i => JSON.parse(i))
     }
     return this._sendMemory('lrangeAndDel', {key})
+  }
+
+  /**
+   * Claims the items at the head of a list for processing, without removing them.
+   *
+   * Why: a consumer that drains a list (lrangeAndDel) holds the only copy of its items until
+   * it has handled them; if it crashes, or a call to put some back fails, they are gone, and a
+   * snapshot of the list taken meanwhile misses them. Claimed items stay in the list until
+   * lsettle() removes them in the same step that stores the outcome, so the list always holds
+   * every item not yet settled. The claim records the owner and the number of items claimed;
+   * items appended later are not part of it.
+   *
+   * A claim left by an earlier owner (a consumer that crashed) is taken over: the same items are
+   * returned and the earlier owner's lsettle() no longer applies. Processing is therefore
+   * at-least-once. Callers serialise consumers of one list (WriteBuffer holds its flush lock), so
+   * a claim is only taken over from an owner that crashed or lost that lock.
+   *
+   * @param {string} key - The list
+   * @param {string} claimKey - Where the claim is kept
+   * @param {string} owner - Token identifying this consumer
+   * @returns {Promise<Array>} The claimed items (empty when the list is empty)
+   */
+  async lclaim(key, claimKey, owner) {
+    if (this.config.driver === 'redis') {
+      const raw = await this.redis.eval(LCLAIM, {keys: [key, claimKey], arguments: [String(owner)]})
+      return (raw || []).map(i => JSON.parse(i))
+    }
+    return this._sendMemory('lclaim', {key, claimKey, owner: String(owner)})
+  }
+
+  /**
+   * Settles a claim: removes the claimed items from the list, appends `pushes` and releases the
+   * claim, as one atomic step.
+   * Why: storing the outcome (items to retry, items set aside) and removing the claimed items in
+   * separate calls loses items, or keeps them twice, when the consumer stops between them.
+   * @param {string} key - The list given to lclaim()
+   * @param {string} claimKey - The claim key given to lclaim()
+   * @param {string} owner - The owner given to lclaim()
+   * @param {Object<string, Array>} [pushes] - Items to append, by list key (the claimed list included)
+   * @returns {Promise<boolean>} false when the claim is no longer this owner's (nothing changed)
+   */
+  async lsettle(key, claimKey, owner, pushes = {}) {
+    const targets = Object.entries(pushes).filter(([, items]) => items.length > 0)
+    if (this.config.driver === 'redis') {
+      const args = [String(owner), ...targets.map(([, items]) => String(items.length))]
+      for (const [, items] of targets) for (const item of items) args.push(JSON.stringify(item))
+      const keys = [key, claimKey, ...targets.map(([target]) => target)]
+      return Number(await this.redis.eval(LSETTLE, {keys, arguments: args})) === 1
+    }
+    return this._sendMemory('lsettle', {key, claimKey, owner: String(owner), pushes: Object.fromEntries(targets)})
   }
 
   // --- Set Operations ---
@@ -810,6 +889,36 @@ class Ipc extends EventEmitter {
         const items = data.value
         this._memoryStore.delete(msg.key)
         return items
+      }
+
+      case 'lclaim': {
+        const data = this._memoryStore.get(msg.key)
+        const list = data && Array.isArray(data.value) ? data.value : []
+        const claim = this._memoryStore.get(msg.claimKey)?.value
+        const n = Math.min(claim ? claim.n : list.length, list.length)
+        if (n === 0) {
+          this._memoryStore.delete(msg.claimKey)
+          return []
+        }
+        this._memoryStore.set(msg.claimKey, {value: {owner: msg.owner, n}, expireAt: Infinity})
+        return list.slice(0, n)
+      }
+      case 'lsettle': {
+        const claim = this._memoryStore.get(msg.claimKey)?.value
+        if (!claim || claim.owner !== msg.owner) return false
+        const data = this._memoryStore.get(msg.key)
+        if (data && Array.isArray(data.value)) {
+          data.value.splice(0, claim.n)
+          if (data.value.length === 0) this._memoryStore.delete(msg.key)
+        }
+        this._memoryStore.delete(msg.claimKey)
+        for (const [target, items] of Object.entries(msg.pushes)) {
+          const entry = this._memoryStore.get(target) || {value: [], expireAt: Infinity}
+          if (!Array.isArray(entry.value)) entry.value = []
+          for (const item of items) entry.value.push(item)
+          this._memoryStore.set(target, entry)
+        }
+        return true
       }
 
       // --- Set ---

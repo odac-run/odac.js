@@ -79,6 +79,14 @@ const items = await Odac.Ipc.lrange('events', 0, -1)
 
 // Bound a list that only grows: keep the newest 1000
 await Odac.Ipc.ltrim('events', -1000, -1)
+
+// Reliable consumer (at-least-once). lclaim returns the head WITHOUT removing it; lsettle removes
+// the claimed items, appends the outcome and releases the claim in ONE atomic step. A crashed
+// consumer's claim is taken over by the next lclaim (same items); its late lsettle → false.
+// Serialise consumers of one list with a lock. Never drain with lrangeAndDel and push back after.
+const owner = crypto.randomUUID()
+const jobs = await Odac.Ipc.lclaim('jobs', 'jobs:claim', owner)
+await Odac.Ipc.lsettle('jobs', 'jobs:claim', owner, {jobs: retry, 'jobs:failed': failed}) // → true | false
 ```
 
 ### 5. Sets

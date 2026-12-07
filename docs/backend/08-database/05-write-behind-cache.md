@@ -129,7 +129,7 @@ await Odac.DB.activity_log.buffer.insert(events.map(e => ({user_id: e.user, acti
 Every element must be a row object; anything else rejects with a `TypeError` before a row is queued.
 An empty array is a no-op.
 
-The queue auto-flushes immediately if it exceeds `maxQueueSize` (default: 10,000 rows).
+The queue auto-flushes immediately if it exceeds `maxQueueSize` (default: 10,000 rows), unless a flush is already running. Rows being flushed count toward `maxQueueLength` until their outcome is stored.
 
 If the queue keeps growing because flushes fail (database outage) or cannot keep up, it is capped at `maxQueueLength` (default: 10 × `maxQueueSize`). Past the cap, `buffer.insert()` writes the row straight to the database instead of queuing it, and **rejects** if that write fails. No row is dropped and memory stays bounded; buffering resumes once the queue drains below the cap. Rows inserted directly may land before older queued rows. An array fills only the room left under the cap and inserts the rest directly; if that direct insert fails, the rows already queued stay queued. Set `maxQueueLength` to `0` to disable the cap.
 
@@ -237,6 +237,7 @@ await Odac.DB.analytics.events.buffer.insert({type: 'click', target: '#cta'})
 | Worker crash | No data loss — all state is in the Primary process (memory) or Redis |
 | Primary crash | Pending data recovered from LMDB checkpoint on next startup *(memory driver)* |
 | Server crash (Redis) | Pending data is durable in Redis — recovered on next flush cycle |
+| Crash or Ipc failure during a queue flush | Queued rows stay in the queue (and checkpoint) until the flush's outcome is stored; the next flush resumes them. Rows inserted just before the crash may be inserted **again** (at-least-once) |
 | DB flush error | Data is retained in Ipc and retried on the next flush cycle |
 | Graceful shutdown | Automatic final flush before connections close |
 | `get()` after `increment()` | Returns base + buffered delta — always accurate, no extra DB read |
