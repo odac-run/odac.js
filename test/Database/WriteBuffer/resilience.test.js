@@ -116,6 +116,49 @@ describe('WriteBuffer - poison rows', () => {
     expect(await Ipc.smembers('wb:idx:dlq')).not.toContain('default:events')
   })
 
+  it('keeps uncleared dead letters checkpointed when a clear stops before draining', async () => {
+    await WriteBuffer.insert('default', 'events', {type: null})
+    for (let i = 0; i < 3; i++) await WriteBuffer.flush()
+    jest.spyOn(Ipc, 'lrangeAndDel').mockRejectedValueOnce(new Error('IPC request timed out: lrangeAndDel'))
+
+    await expect(WriteBuffer.clearDeadLetters('default', 'events')).rejects.toThrow('timed out')
+    await WriteBuffer._writeCheckpoint()
+
+    expect(await Ipc.smembers('wb:idx:dlq')).toContain('default:events')
+    expect(storageData.get('wb:d:default:events').map(letter => letter.row)).toEqual([{type: null}])
+  })
+
+  it('returns drained dead letters even when unindexing them fails', async () => {
+    await WriteBuffer.insert('default', 'events', {type: null})
+    for (let i = 0; i < 3; i++) await WriteBuffer.flush()
+    jest.spyOn(Ipc, 'srem').mockRejectedValueOnce(new Error('IPC request timed out: srem'))
+
+    const cleared = await WriteBuffer.clearDeadLetters('default', 'events')
+
+    expect(cleared.map(letter => letter.row)).toEqual([{type: null}])
+    expect(await WriteBuffer.deadLetters('default', 'events')).toEqual([])
+  })
+
+  it('keeps a dead letter pushed while a clear is unindexing the list', async () => {
+    await WriteBuffer.insert('default', 'events', {type: null})
+    for (let i = 0; i < 3; i++) await WriteBuffer.flush()
+    const late = {row: {type: 'late'}, error: 'x', at: 0}
+    const drain = Ipc.lrangeAndDel.bind(Ipc)
+    jest.spyOn(Ipc, 'lrangeAndDel').mockImplementationOnce(async key => {
+      const letters = await drain(key)
+      // The push lands after the drain and indexes the list before the clear unindexes it.
+      await WriteBuffer._pushDeadLetters('default:events', [late])
+      return letters
+    })
+
+    const cleared = await WriteBuffer.clearDeadLetters('default', 'events')
+    await WriteBuffer._writeCheckpoint()
+
+    expect(cleared.map(letter => letter.row)).toEqual([{type: null}])
+    expect(await Ipc.smembers('wb:idx:dlq')).toContain('default:events')
+    expect(storageData.get('wb:d:default:events')).toEqual([late])
+  })
+
   it('recovers a checkpoint with more dead letters than one call can take as arguments', async () => {
     WriteBuffer._config.maxDeadLetters = 0
     const letters = Array.from({length: 200_000}, (_, id) => ({row: {id}, error: 'x', at: 0}))

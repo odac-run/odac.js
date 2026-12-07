@@ -318,11 +318,22 @@ class WriteBuffer {
    */
   async clearDeadLetters(connection, table) {
     const queueKey = `${connection}:${table}`
-    // Unindexed first: a letter pushed between the two steps is then either returned here or
-    // indexed again by its push. The other order could leave such a letter out of checkpoints.
-    await Odac.Ipc.srem('wb:idx:dlq', queueKey)
-    const letters = await Odac.Ipc.lrangeAndDel(`wb:dlq:${queueKey}`)
-    this._dropCheckpoint([`wb:d:${queueKey}`])
+    const listKey = `wb:dlq:${queueKey}`
+    // Drained before it is unindexed: a caller that stops between the steps (a crashed worker,
+    // an IPC timeout) leaves at most a stale index entry, never letters that checkpoints skip.
+    // A letter pushed after the drain whose own index add ran before srem is indexed again here,
+    // and its checkpoint is kept for the next snapshot to rewrite rather than dropped.
+    // Once drained, the letters exist only here: an index step that fails must not throw them away.
+    const letters = await Odac.Ipc.lrangeAndDel(listKey)
+    try {
+      await Odac.Ipc.srem('wb:idx:dlq', queueKey)
+      if ((await Odac.Ipc.llen(listKey)) > 0) await Odac.Ipc.sadd('wb:idx:dlq', queueKey)
+      else this._dropCheckpoint([`wb:d:${queueKey}`])
+    } catch (err) {
+      console.error(
+        JSON.stringify({level: 'WARN', message: 'WriteBuffer could not unindex cleared dead letters', queue: queueKey, error: err?.message})
+      )
+    }
     return letters
   }
 
