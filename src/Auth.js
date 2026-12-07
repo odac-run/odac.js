@@ -397,25 +397,26 @@ class Auth {
 
   // An attempt is counted before its password is checked. Reading the counters first and
   // counting the failure after the check let concurrent requests all pass the limit while
-  // their scrypt checks were still running. Each flag is true when that counter is within its limit.
+  // their scrypt checks were still running. A full counter is left as it is, so refused attempts
+  // never add to it; each result names the window its hit went to.
   async #reserveLoginAttempt(throttle) {
     const [account, ip] = await Promise.all([
-      Odac.Ipc.incrBy(throttle.account, 1, throttle.window),
-      Odac.Ipc.incrBy(throttle.ip, 1, throttle.window)
+      Odac.Ipc.take(throttle.account, throttle.maxAccount, throttle.window),
+      Odac.Ipc.take(throttle.ip, throttle.maxIp, throttle.window)
     ])
-    return {account: account <= throttle.maxAccount, ip: ip <= throttle.maxIp}
+    return {account, ip}
   }
 
   // Returns a reserved attempt that did not end as a wrong password (refused for the limit,
-  // a lookup that threw, or a success), so only failures fill the window. A refused attempt
-  // gives back only the counters still within their limit: a counter over it is full until its
-  // window ends anyway, and a give-back that lands after the window ended would cancel an attempt
-  // counted in the next one. Ipc never lets a late give-back open a window below zero.
-  async #releaseLoginAttempt(throttle, {success = false, account = true, ip = true} = {}) {
+  // a lookup that threw, or a success), so only failures fill the window. Each hit goes back
+  // only to the window it was taken from: one returned after its window ended must not cancel
+  // an attempt counted in the next. A success clears the account counter outright, since that
+  // client and account just proved the password.
+  async #releaseLoginAttempt(throttle, reserved, {success = false} = {}) {
     const releases = []
     if (success) releases.push(Odac.Ipc.del(throttle.account))
-    else if (account) releases.push(Odac.Ipc.incrBy(throttle.account, -1, throttle.window))
-    if (ip) releases.push(Odac.Ipc.incrBy(throttle.ip, -1, throttle.window))
+    else if (reserved.account.taken) releases.push(Odac.Ipc.giveBack(throttle.account, reserved.account.window))
+    if (reserved.ip.taken) releases.push(Odac.Ipc.giveBack(throttle.ip, reserved.ip.window))
     await Promise.all(releases).catch(() => {})
   }
 
@@ -497,9 +498,9 @@ class Auth {
     where = await Auth.#resolveCriteria(where)
     method ??= Auth.#hasSecret(where) ? 'password' : 'direct'
     const throttle = this.#loginThrottleKeys(where)
-    const within = throttle && (await this.#reserveLoginAttempt(throttle))
-    if (within && !(within.account && within.ip)) {
-      await this.#releaseLoginAttempt(throttle, within)
+    const reserved = throttle && (await this.#reserveLoginAttempt(throttle))
+    if (reserved && !(reserved.account.taken && reserved.ip.taken)) {
+      await this.#releaseLoginAttempt(throttle, reserved)
       await this.#loginFailed(where, method, 'throttled')
       return {success: false, reason: 'throttled'}
     }
@@ -508,14 +509,14 @@ class Auth {
     try {
       user = await this.check(where)
     } catch (e) {
-      if (throttle) await this.#releaseLoginAttempt(throttle)
+      if (throttle) await this.#releaseLoginAttempt(throttle, reserved)
       throw e
     }
     if (!user) {
       await this.#loginFailed(where, method, 'invalid')
       return {success: false, reason: 'invalid'}
     }
-    if (throttle) await this.#releaseLoginAttempt(throttle, {success: true})
+    if (throttle) await this.#releaseLoginAttempt(throttle, reserved, {success: true})
 
     if (!(await this.#allowLogin(user, method))) {
       await this.#loginFailed(where, method, 'denied')

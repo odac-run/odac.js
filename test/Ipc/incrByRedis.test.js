@@ -8,13 +8,8 @@ const mockClient = {
   connect: jest.fn().mockResolvedValue(undefined),
   duplicate: jest.fn(() => ({connect: jest.fn().mockResolvedValue(undefined), quit: jest.fn().mockResolvedValue(undefined)})),
   eval: jest.fn(async (script, {keys: [key], arguments: [delta, ttl]}) => {
-    if (Number(delta) < 0 && !store.has(key)) return 0
     const entry = store.get(key) ?? {value: 0, ttl: -1}
     entry.value += Number(delta)
-    if (entry.value <= 0) {
-      store.delete(key)
-      return 0
-    }
     if (entry.ttl === -1) entry.ttl = Number(ttl)
     store.set(key, entry)
     return String(entry.value)
@@ -69,12 +64,9 @@ describe('Ipc redis - incrBy()', () => {
     expect(store.get('rate').ttl).toBe(42)
   })
 
-  it('never lets a negative delta open a window below zero', async () => {
-    await expect(Ipc.incrBy('rate', -1, 60)).resolves.toBe(0)
-    expect(store.has('rate')).toBe(false)
-    const script = mockClient.eval.mock.calls[0][0]
-    expect(script).toContain("redis.call('EXISTS', KEYS[1]) == 0 then return 0")
-    expect(script).toContain("redis.call('DEL', KEYS[1])")
+  it('keeps the count signed: a negative delta on a missing key goes below zero', async () => {
+    await expect(Ipc.incrBy('rate', -1, 60)).resolves.toBe(-1)
+    expect(store.get('rate')).toEqual({value: -1, ttl: 60})
   })
 
   it('never sets an expiry without a ttl', async () => {

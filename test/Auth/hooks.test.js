@@ -1,3 +1,4 @@
+const cluster = require('node:cluster')
 const nodeCrypto = require('crypto')
 const fs = require('fs')
 const os = require('os')
@@ -5,6 +6,7 @@ const path = require('path')
 
 const Auth = require('../../src/Auth.js')
 const Hook = require('../../src/Hook.js')
+const Ipc = require('../../src/Ipc.js')
 const Var = require('../../src/Var.js')
 
 // hook/auth.js: beforeLogin can veto a sign-in, login runs after the token is stored, and
@@ -17,7 +19,6 @@ describe('Auth hooks (hook/auth.js)', () => {
   let users
   let tokens
   let magic
-  let ipc
   let calls
   let behavior
 
@@ -75,11 +76,11 @@ describe('Auth hooks (hook/auth.js)', () => {
     delete global.__authHookBehavior
   })
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    Object.defineProperty(cluster, 'isPrimary', {value: true, configurable: true})
     users = [{id: 'u1', email: 'a@example.com', password: stored, name: 'Ada'}]
     tokens = []
     magic = []
-    ipc = new Map()
     calls = []
     behavior = {}
     global.__authHookCalls = calls
@@ -100,19 +101,15 @@ describe('Auth hooks (hook/auth.js)', () => {
           return table(magic)
         }
       },
-      Ipc: {
-        get: async key => ipc.get(key) ?? null,
-        incrBy: async (key, delta) => {
-          ipc.set(key, (ipc.get(key) ?? 0) + delta)
-          return ipc.get(key)
-        },
-        del: async key => ipc.delete(key)
-      },
+      Ipc,
       Var: value => new Var(value)
     }
+    Ipc._memoryStore?.clear()
+    await Ipc.init()
   })
 
-  afterEach(() => {
+  afterEach(async () => {
+    await Ipc.close()
     delete global.Odac
   })
 

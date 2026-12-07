@@ -121,7 +121,30 @@ const attempts = await Odac.Ipc.incrBy(`signup:${Odac.Request.ip}`, 1, 3600)
 if (attempts > 10) return Odac.Request.abort(429)
 ```
 
-A windowed counter never goes below zero. A negative delta on a counter that does not exist (or whose window has ended) returns `0` without creating it, and a counter that reaches `0` is removed. Giving back a hit — for example an attempt that turned out not to count — is therefore safe even when the window ended in between: it can never start the next window below zero and grant extra hits.
+The count is signed: a negative delta on a key that does not exist (or whose window has ended) creates it below zero. To give hits back to a limit, use `take` / `giveBack` below.
+
+### Fixed-Window Limits
+
+When a hit has to be counted *before* the work it guards and returned when it turns out not to count, such as a login attempt reserved before its password check, use `take` and `giveBack`:
+
+```javascript
+const hit = await Odac.Ipc.take(`export:${Odac.Request.ip}`, 10, 3600)
+if (!hit.taken) return Odac.Request.abort(429)
+
+try {
+  await runExport()
+} catch (err) {
+  await Odac.Ipc.giveBack(`export:${Odac.Request.ip}`, hit.window) // a failed export does not count
+  throw err
+}
+```
+
+- `take(key, limit, ttl)` adds one hit unless the window already holds `limit`; a full window is refused **without being changed**, so refused requests never add to it. It resolves to `{taken, count, window}`.
+- The window opens with its first hit and lasts `ttl` seconds; later hits never extend it. `get(key)` reads the count without taking a hit.
+- `giveBack(key, window)` returns one hit only if `window` is still the key's current window, and resolves to `true` when it did. A hit returned after its window ended is ignored instead of cancelling a hit counted in the next window. A window whose count reaches `0` is closed.
+- On Redis both are single atomic scripts; the window id is kept in a companion key, `<key>:w`, with the same expiry.
+
+`Odac.Auth` throttles password logins this way.
 
 ---
 
@@ -211,6 +234,8 @@ try {
 | `del(key)` | Delete a key |
 | `incrBy(key, delta, ttl?)` | Atomically increment a numeric key; `ttl` (seconds) makes it a fixed window |
 | `decrBy(key, delta)` | Atomically decrement a numeric key |
+| `take(key, limit, ttl)` | Take one hit from a fixed-window limit unless it is full; resolves to `{taken, count, window}` |
+| `giveBack(key, window)` | Return a hit to the window it was taken from; ignored once that window has ended |
 | `hset(key, fields)` | Merge fields into a hash map |
 | `hgetall(key)` | Retrieve all fields of a hash map |
 | `rpush(key, ...items)` | Append items to a list |

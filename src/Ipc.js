@@ -16,14 +16,37 @@ function sendToWorker(worker, message) {
 }
 
 // INCRBYFLOAT and its window expiry in one atomic step. TTL -1 means the key has no expiry: a new
-// key, or one left without it. A window count never goes below zero: a negative delta does not
-// create the key (its window already ended) and a count that reaches zero is removed.
+// key, or one left without it.
 const INCR_WITH_TTL =
-  "if tonumber(ARGV[1]) < 0 and redis.call('EXISTS', KEYS[1]) == 0 then return 0 end " +
   "local v = redis.call('INCRBYFLOAT', KEYS[1], ARGV[1]) " +
-  "if tonumber(v) <= 0 then redis.call('DEL', KEYS[1]) return 0 end " +
   "if redis.call('TTL', KEYS[1]) == -1 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end " +
   'return v'
+
+// take(): KEYS = counter, its window id; ARGV = limit, ttl (s), id for a new window.
+// A full window is left unchanged. A missing or non-positive count opens a new window under the
+// given id; a count found without an id (written by incrBy) is adopted under it with its expiry.
+const TAKE =
+  "local n = tonumber(redis.call('GET', KEYS[1]) or '0') or 0 " +
+  "if n >= tonumber(ARGV[1]) then return {0, n, redis.call('GET', KEYS[2]) or ''} end " +
+  'if n <= 0 then ' +
+  "redis.call('SET', KEYS[1], 1, 'EX', ARGV[2]) redis.call('SET', KEYS[2], ARGV[3], 'EX', ARGV[2]) " +
+  'return {1, 1, ARGV[3]} end ' +
+  "n = redis.call('INCR', KEYS[1]) " +
+  "local ms = redis.call('PTTL', KEYS[1]) " +
+  "if ms < 0 then redis.call('EXPIRE', KEYS[1], ARGV[2]) ms = tonumber(ARGV[2]) * 1000 end " +
+  "local w = redis.call('GET', KEYS[2]) " +
+  "if not w then w = ARGV[3] redis.call('SET', KEYS[2], w, 'PX', ms) end " +
+  'return {1, n, w}'
+
+// giveBack(): KEYS = counter, its window id; ARGV = window id. Nothing changes unless the
+// counter is still in that window; a count that reaches zero ends the window.
+const GIVE_BACK =
+  "if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end " +
+  "if redis.call('DECR', KEYS[1]) <= 0 then redis.call('DEL', KEYS[1], KEYS[2]) end " +
+  'return 1'
+
+// Redis key holding the id of a take() counter's current window.
+const windowKey = key => `${key}:w`
 
 class Ipc extends EventEmitter {
   constructor() {
@@ -101,10 +124,9 @@ class Ipc extends EventEmitter {
    * instead of accumulating one key per client forever. A counter found without an expiry gets
    * one, so a key left behind without it (e.g. by an older version) still expires.
    *
-   * A windowed counter never goes below zero. A negative delta on a missing or expired key
-   * returns 0 without creating it, and a count that reaches zero is removed. Why: a caller that
-   * gives back an increment (a login attempt that was not a failure) can do so after the window
-   * ended; created anew, the key would start the next window below zero and grant extra hits.
+   * The count is signed: a negative delta on a missing or expired key creates it below zero.
+   * Use take() and giveBack() for a limit whose hits may be returned: a give-back sent with
+   * incrBy cannot tell the window it belongs to from the one that replaced it.
    *
    * On Redis the increment and the expiry run as one script: as two commands, a crash or a
    * failed EXPIRE between them left a counter that never expired, which turned a login
@@ -128,6 +150,56 @@ class Ipc extends EventEmitter {
    */
   async decrBy(key, delta) {
     return this.incrBy(key, -delta)
+  }
+
+  /**
+   * Takes one hit from a fixed-window limit, unless the window is already full.
+   *
+   * Why: a limiter that counts a hit before the work it guards (a login counted before its
+   * password check, so concurrent requests cannot all pass the limit) must be able to return
+   * hits that did not count. With incrBy, a return that lands after the window ended takes a
+   * hit off the next window, and a refused request still adds to a full counter. take() refuses
+   * a full window without changing it and names the window each hit went to, and giveBack()
+   * returns a hit only to that window.
+   *
+   * The window opens with the first hit and lasts `ttl` seconds; later hits never extend it.
+   * get(key) reads the count, so a limit can be checked without taking a hit.
+   *
+   * @param {string} key
+   * @param {number} limit - Hits a window holds (positive integer)
+   * @param {number} ttl - Window length in seconds (positive)
+   * @returns {Promise<{taken: boolean, count: number, window: string|null}>} taken is false when
+   *   the window was full; count is the window's count after the call; window identifies it for
+   *   giveBack() (null only when a full window carries no id).
+   */
+  async take(key, limit, ttl) {
+    if (!Number.isInteger(limit) || limit < 1) throw new TypeError('Ipc.take(): limit must be a positive integer')
+    if (!(ttl > 0)) throw new TypeError('Ipc.take(): ttl must be a positive number of seconds')
+    const window = require('node:crypto').randomUUID()
+    if (this.config.driver === 'redis') {
+      const [taken, count, id] = await this.redis.eval(TAKE, {
+        keys: [key, windowKey(key)],
+        arguments: [String(limit), String(Math.ceil(ttl)), window]
+      })
+      return {taken: Number(taken) === 1, count: Number(count), window: id || null}
+    }
+    return this._sendMemory('take', {key, limit, ttl, window})
+  }
+
+  /**
+   * Returns a hit taken with take(), if its window is still the current one.
+   * Why: a hit returned after its window ended must not cancel one counted in the next window.
+   * A window whose count reaches zero is closed, so the next take() opens a full one.
+   * @param {string} key
+   * @param {string} window - The window take() returned for the hit
+   * @returns {Promise<boolean>} true if the hit was returned
+   */
+  async giveBack(key, window) {
+    if (typeof window !== 'string' || window === '') return false
+    if (this.config.driver === 'redis') {
+      return Number(await this.redis.eval(GIVE_BACK, {keys: [key, windowKey(key)], arguments: [window]})) === 1
+    }
+    return this._sendMemory('giveBack', {key, window})
   }
 
   // --- Hash Operations ---
@@ -652,25 +724,41 @@ class Ipc extends EventEmitter {
 
       // --- Atomic Counter ---
       case 'incrBy': {
-        const windowed = msg.ttl > 0
         let data = this._memoryStore.get(msg.key)
         if (!data || (data.expireAt !== Infinity && Date.now() > data.expireAt)) {
-          // Same rules as the Redis script: a give-back never opens a window below zero.
-          if (windowed && msg.delta < 0) {
-            this._memoryStore.delete(msg.key)
-            return 0
-          }
           data = {value: 0, expireAt: Infinity}
         }
-        // A counter without an expiry gets the window's.
-        if (windowed && data.expireAt === Infinity) data.expireAt = Date.now() + msg.ttl * 1000
+        // Same rule as the Redis script: a counter without an expiry gets the window's.
+        if (msg.ttl > 0 && data.expireAt === Infinity) data.expireAt = Date.now() + msg.ttl * 1000
         data.value = (typeof data.value === 'number' ? data.value : 0) + msg.delta
-        if (windowed && data.value <= 0) {
-          this._memoryStore.delete(msg.key)
-          return 0
-        }
         this._memoryStore.set(msg.key, data)
         return data.value
+      }
+
+      // --- Fixed-window limit (same rules as the TAKE / GIVE_BACK scripts) ---
+      case 'take': {
+        const now = Date.now()
+        let data = this._memoryStore.get(msg.key)
+        if (data && data.expireAt !== Infinity && now > data.expireAt) data = null
+        const count = data && typeof data.value === 'number' ? data.value : 0
+        if (count >= msg.limit) return {taken: false, count, window: data.window ?? null}
+        if (count <= 0) {
+          data = {value: 1, expireAt: now + msg.ttl * 1000, window: msg.window}
+        } else {
+          if (data.expireAt === Infinity) data.expireAt = now + msg.ttl * 1000
+          data.window ??= msg.window
+          data.value = count + 1
+        }
+        this._memoryStore.set(msg.key, data)
+        return {taken: true, count: data.value, window: data.window}
+      }
+      case 'giveBack': {
+        const data = this._memoryStore.get(msg.key)
+        if (!data || data.window !== msg.window) return false
+        if (data.expireAt !== Infinity && Date.now() > data.expireAt) return false
+        data.value -= 1
+        if (data.value <= 0) this._memoryStore.delete(msg.key)
+        return true
       }
 
       // --- Hash ---
