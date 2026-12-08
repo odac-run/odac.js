@@ -178,6 +178,68 @@ describe('Auth.magic()', () => {
     expect(inserted[0].created_at).toBeInstanceOf(Date)
   })
 
+  describe('per-IP limit', () => {
+    // Rows the limit queries see: the inserted links, filtered by every equality where().
+    const countingTable = () => {
+      const filters = []
+      const query = {
+        delete: () => Promise.resolve(0),
+        first: () => Promise.resolve(null),
+        insert: row => {
+          inserted.push(row)
+          return Promise.resolve([1])
+        },
+        schema: () => Promise.resolve(),
+        then: (resolve, reject) =>
+          Promise.resolve(inserted.filter(row => filters.every(([column, value]) => row[column] === value))).then(resolve, reject),
+        where: (column, ...rest) => {
+          if (rest.length === 1) filters.push([column, rest[0]])
+          return query
+        }
+      }
+      return query
+    }
+
+    const ask = (ip, n) => new Auth(makeRequest({ip})).magic(`user${n}@example.com`)
+
+    beforeEach(() => {
+      global.Odac.Config.url = 'https://www.example.com'
+      global.Odac.DB = new Proxy({fn: {now: () => new Date()}}, {get: (target, prop) => (prop in target ? target[prop] : countingTable())})
+    })
+
+    it('counts every address of one IPv6 /64 as one client', async () => {
+      for (let n = 1; n <= 5; n++) expect((await ask(`2001:db8:1:2::${n.toString(16)}`, n)).success).toBe(true)
+
+      const result = await ask('2001:db8:1:2:dead:beef:0:6', 6)
+
+      expect(result.success).toBe(false)
+      expect(sent).toHaveLength(5)
+      expect(inserted[0].ip).toBe('2001:db8:1:2::1')
+      expect(inserted[0].ip_scope).toBe('2001:db8:1:2:0:0:0:0/64')
+    })
+
+    it('keeps neighbouring IPv6 networks apart', async () => {
+      for (let n = 1; n <= 5; n++) await ask(`2001:db8:1:2::${n}`, n)
+
+      expect((await ask('2001:db8:1:3::1', 6)).success).toBe(true)
+    })
+
+    it('honours request.ipv6Prefix', async () => {
+      global.Odac.Config.request = {ipv6Prefix: 48}
+      for (let n = 1; n <= 5; n++) await ask(`2001:db8:1:${n}::1`, n)
+
+      expect((await ask('2001:db8:1:ffff::1', 6)).success).toBe(false)
+    })
+
+    it('counts IPv4 addresses one by one', async () => {
+      for (let n = 1; n <= 5; n++) await ask('203.0.113.9', n)
+
+      expect((await ask('203.0.113.9', 6)).success).toBe(false)
+      expect((await ask('203.0.113.10', 7)).success).toBe(true)
+      expect(inserted[0].ip_scope).toBe('203.0.113.9')
+    })
+  })
+
   it('rejects a configured url that is not http(s)', async () => {
     global.Odac.Config.url = 'javascript:alert(1)'
     const {result} = await linkFor(makeRequest())

@@ -159,7 +159,7 @@ The emailed link is built from `auth.magicLinkUrl`, then `url` (both may include
  
  1.  **Rate Limiting**: Odac enforces a 3-layer defense system:
      *   **Session Cooldown**: immediate cookie-based block for rapid clicks (Default: 30s).
-     *   **IP Limit**: prevents mass attacks from a single source.
+     *   **IP Limit**: prevents mass attacks from a single source. An IPv6 client is counted per network, not per address: an IPv6 subscriber owns at least a /64 and could otherwise send every request from a fresh address. The network size is `request.ipv6Prefix` (Default: `64`, see [IPv6 clients and IP-based limits](../06-request-and-response/01-the-request-object-what-is-the-user-asking-for.md#ipv6-clients-and-ip-based-limits)). IPv4 addresses are counted one by one.
      *   **Email Limit**: prevents spamming a specific user.
  2.  **Token Security**: Tokens are hashed in the database (`token_hash`) using secure hashing algorithms. The raw token is only sent to the user's email and never stored.
  3.  **One-Time Use**: Tokens are immediately deleted upon successful verification or expiration.

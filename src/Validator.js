@@ -2,6 +2,7 @@ const https = require('https')
 const fs = require('fs')
 const fsPromises = fs.promises
 const path = require('path')
+const {ipScope} = require('./Request/IpScope.js')
 
 const MIME_TYPES = require('./Route/MimeTypes.js')
 
@@ -526,7 +527,8 @@ class Validator {
     if (!this.#completed) await this.#validate()
 
     const page = this.#request.url.split('?')[0]
-    const key = `brute:${page}:${this.#request.ip}`
+    // IPv6 clients are counted per network prefix: one subscriber owns a whole /64 or more.
+    const key = `brute:${page}:${ipScope(this.#request.ip, this.#odac.Config?.request?.ipv6Prefix)}`
     const failed = Object.keys(this.#message).length > 0
     // Ipc.incrBy is atomic across workers, so concurrent failures cannot be lost.
     const count = failed ? await ipc.incrBy(key, 1, windowSeconds) : Number((await ipc.get(key)) ?? 0)

@@ -9,9 +9,10 @@ const cluster = require('node:cluster')
 let Ipc
 let RateLimit
 
-function makeOdac({ip = '203.0.113.7', user = null} = {}) {
+function makeOdac({ip = '203.0.113.7', user = null, config = {}} = {}) {
   const headers = {}
   return {
+    Config: config,
     Ipc,
     Auth: {user: () => user},
     Request: {
@@ -55,6 +56,33 @@ describe('RateLimit.consume()', () => {
     expect(results.map(r => r.allowed)).toEqual([true, true, false])
     expect(results[0].Odac.Request.abort).not.toHaveBeenCalled()
     expect(results[2].Odac.Request.abort).toHaveBeenCalledWith(429)
+  })
+
+  it('counts every address of one IPv6 /64 as one client by default', async () => {
+    const limit = RateLimit.normalize({max: 2, window: 60000}, 'www:post:/send')
+
+    const allowed = []
+    for (const ip of ['2001:db8:1:2::1', '2001:db8:1:2::2', '2001:db8:1:2:dead:beef:0:3']) {
+      allowed.push(await RateLimit.consume(makeOdac({ip}), limit))
+    }
+
+    expect(allowed).toEqual([true, true, false])
+    expect(await RateLimit.consume(makeOdac({ip: '2001:db8:1:3::1'}), limit)).toBe(true)
+  })
+
+  it('groups IPv6 clients by request.ipv6Prefix', async () => {
+    const limit = RateLimit.normalize({max: 1, window: 60000}, 'www:post:/send')
+    const config = {request: {ipv6Prefix: 48}}
+
+    expect(await RateLimit.consume(makeOdac({ip: '2001:db8:1:2::1', config}), limit)).toBe(true)
+    expect(await RateLimit.consume(makeOdac({ip: '2001:db8:1:ff::1', config}), limit)).toBe(false)
+  })
+
+  it('leaves the identity a key function returns as it is', async () => {
+    const limit = RateLimit.normalize({max: 1, window: 60000, key: Odac => Odac.Request.ip}, 'www:post:/send')
+
+    expect(await RateLimit.consume(makeOdac({ip: '2001:db8:1:2::1'}), limit)).toBe(true)
+    expect(await RateLimit.consume(makeOdac({ip: '2001:db8:1:2::2'}), limit)).toBe(true)
   })
 
   it('sets the RateLimit headers and Retry-After on rejection', async () => {

@@ -27,7 +27,7 @@ if (await validator.error()) {
 - `error()` - Returns true if validation failed (async)
 - `result(message, data)` - Returns formatted result object (async)
 - `success(callback)` - Returns success result with data
-- `brute(maxAttempts, windowSeconds)` - Brute force protection: counts submissions that fail validation per IP and page; after `maxAttempts` (default 5) every submission is rejected until the window (default 3600 s, starting at the first failure) ends. Call it after defining the checks and `await` it.
+- `brute(maxAttempts, windowSeconds)` - Brute force protection: counts submissions that fail validation per IP (IPv6: per `/64`, see `request.ipv6Prefix`) and page; after `maxAttempts` (default 5) every submission is rejected until the window (default 3600 s, starting at the first failure) ends. Call it after defining the checks and `await` it.
 
 #### Validation Rules
 

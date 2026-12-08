@@ -1,6 +1,7 @@
 const nodeCrypto = require('crypto')
 const Hook = require('./Hook.js')
 const Lang = require('./Lang.js')
+const {ipScope} = require('./Request/IpScope.js')
 const ROTATED_TOKEN_EPOCH_THRESHOLD_MS = 31536000000
 // Window after rotation during which the old token can still recover a lost
 // rotation response (one-shot). Shorter = smaller replay surface; too short
@@ -379,7 +380,8 @@ class Auth {
       .map(key => `${key}=${where[key]}`)
       .join('&')
     const account = nodeCrypto.createHash('sha256').update(identity).digest('hex')
-    const ip = this.#request.ip || 'unknown'
+    // IPv6 clients are counted per network prefix: one subscriber owns a whole /64 or more.
+    const ip = ipScope(this.#request.ip, Odac.Config.request?.ipv6Prefix) || 'unknown'
     const config = Odac.Config.auth || {}
     return {
       account: `auth:login:account:${account}:${ip}`,
@@ -875,6 +877,8 @@ class Auth {
     const maxAttempts = Odac.Config.auth?.magicLinkMaxAttempts || 2 // Per email - very strict
     const maxAttemptsPerIP = Odac.Config.auth?.magicLinkMaxAttemptsPerIP || 5 // Per IP
     const sessionCooldown = Odac.Config.auth?.magicLinkSessionCooldown || 30 * 1000 // 30 seconds default
+    // IPv6 clients are counted per network prefix: one subscriber owns a whole /64 or more.
+    const clientScope = ipScope(this.#request.ip, Odac.Config.request?.ipv6Prefix)
 
     // 1. Session Rate Limit (Fastest, no DB access)
     const lastRequestTime = this.#request.session('magic_last_request')
@@ -896,9 +900,8 @@ class Auth {
       }
 
       // Check IP-based rate limit (prevents mass enumeration attacks)
-      const clientIP = this.#request.ip
       const recentIPRequests = await Odac.DB[magicTable]
-        .where('ip', clientIP)
+        .where('ip_scope', clientScope)
         .where('created_at', '>', new Date(Date.now() - rateLimitWindow))
 
       if (recentIPRequests && recentIPRequests.length >= maxAttemptsPerIP) {
@@ -951,6 +954,7 @@ class Auth {
       email: email,
       token_hash: tokenHash,
       ip: this.#request.ip,
+      ip_scope: clientScope,
       browser: this.#request.header('user-agent'),
       created_at: new Date(),
       expires_at: new Date(Date.now() + 15 * 60 * 1000) // 15 mins
@@ -1114,9 +1118,17 @@ class Auth {
       t.string('email').notNullable().index()
       t.string('token_hash').notNullable()
       t.string('ip')
+      t.string('ip_scope').index()
       t.string('browser')
       t.timestamp('created_at').defaultTo(Odac.DB.fn.now())
       t.timestamp('expires_at')
+    })
+
+    // .schema() is a no-op on an existing table: tables created before ip_scope get it here.
+    // Their older rows keep a null scope, so they leave the per-IP count for one window.
+    if (await Odac.DB.schema.hasColumn(tableName, 'ip_scope')) return
+    await Odac.DB.schema.alterTable(tableName, t => {
+      t.string('ip_scope').index()
     })
   }
 

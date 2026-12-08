@@ -87,6 +87,20 @@ Entries can be IP addresses, CIDR ranges or the names `loopback` and `private`; 
 - **Under ODAC:** a published port or a neighbour container on the same network reaches the app's TCP port directly, but it cannot sign, so it cannot pick its IP or fake HTTPS. The key reaches a container when it starts: an app that was running before the server was updated falls back to trusting private addresses until its next restart.
 - **ODAC tunnels** are signed like the proxy: the ODAC server forwarding the tunnel signs the visitor's address and TLS state as ODAC Cloud reported them, so `ip` and `ssl` describe the visitor.
 
+#### IPv6 clients and IP-based limits
+
+An IPv6 subscriber is given a whole network (at least a `/64`, often a `/56` or `/48`) and can send each request from a different address in it. The built-in IP-based limits (login throttling, `rateLimit` without a `key`, `validator.brute()` and the magic-link limit) therefore count an IPv6 client per network, not per address. IPv4 addresses are counted one by one. `Odac.Request.ip` itself is always the full address.
+
+```json
+{
+  "request": {
+    "ipv6Prefix": 64
+  }
+}
+```
+
+The default `/64` is one subscriber: a home connection or a phone. A shorter prefix such as `56` or `48` also catches clients that hold larger blocks (some hosting providers hand out a `/48`), but behind ISPs that give each customer a `/64` it makes neighbouring customers share one limit.
+
 ### Raw Request Body (Webhooks & HMAC)
 
 Use `Odac.rawBody()` (or `Odac.Request.rawBody()`) to access the exact, unmodified bytes received on the wire. This is required for cryptographic signature verification (such as Stripe, GitHub, or Slack HMAC webhooks) where re-serializing parsed JSON would alter whitespace or key order, as well as for non-JSON payloads like XML or raw binary data.

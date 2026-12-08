@@ -14,16 +14,17 @@ function makeIpc(counterValue) {
   }
 }
 
-function makeReq() {
+function makeReq(ip = '9.9.9.9') {
   return {
-    ip: '9.9.9.9',
+    ip,
     url: '/login?next=/home',
     request: async () => undefined
   }
 }
 
-function makeOdac(ipc) {
+function makeOdac(ipc, config = {}) {
   return {
+    Config: config,
     Var: () => ({is: () => false}),
     // Kept to prove the fix no longer routes through the monolithic Storage blob.
     Storage: {get: jest.fn(() => ({})), put: jest.fn(() => true)},
@@ -33,8 +34,8 @@ function makeOdac(ipc) {
 
 // Produces a validator that already has a validation error recorded, so brute()
 // actually counts the attempt.
-async function failedValidator(odac) {
-  const v = new Validator(makeReq(), odac)
+async function failedValidator(odac, ip) {
+  const v = new Validator(makeReq(ip), odac)
   v.var('field', '').check('required').message('required')
   await v.error()
   return v
@@ -48,6 +49,22 @@ describe('Validator.brute()', () => {
 
     expect(ipc.incrBy).toHaveBeenCalledTimes(1)
     expect(ipc.incrBy).toHaveBeenCalledWith('brute:/login:9.9.9.9', 1, 3600)
+  })
+
+  it('counts an IPv6 client per /64 network', async () => {
+    const ipc = makeIpc(1)
+    const v = await failedValidator(makeOdac(ipc), '2001:db8:1:2:dead:beef::1')
+    await v.brute(5)
+
+    expect(ipc.incrBy).toHaveBeenCalledWith('brute:/login:2001:db8:1:2:0:0:0:0/64', 1, 3600)
+  })
+
+  it('groups IPv6 clients by request.ipv6Prefix', async () => {
+    const ipc = makeIpc(1)
+    const v = await failedValidator(makeOdac(ipc, {request: {ipv6Prefix: 48}}), '2001:db8:1:2::1')
+    await v.brute(5)
+
+    expect(ipc.incrBy).toHaveBeenCalledWith('brute:/login:2001:db8:1:0:0:0:0:0/48', 1, 3600)
   })
 
   it('uses a custom window length as the counter TTL', async () => {
