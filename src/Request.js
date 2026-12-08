@@ -644,6 +644,8 @@ class OdacRequest {
    * re-serializing parsed objects changes key order and whitespace, breaking
    * signatures. Returns a Buffer by default to avoid UTF-8 decoding overhead
    * and byte corruption, or a decoded string when `encoding` is specified.
+   * Each call returns its own copy of the bytes, so changing one result never
+   * changes what later calls return.
    * Returns null for multipart uploads (streamed to disk, never buffered in RAM),
    * oversized bodies rejected with 413, after the response has ended, or when the
    * client disconnects before the body is complete.
@@ -659,7 +661,9 @@ class OdacRequest {
     if (this.#isMultipart) return null
     const resolveRaw = () => {
       if (this.#rawBody === null) return null
-      return encoding === undefined ? this.#rawBody : this.#rawBody.toString(encoding)
+      // A copy, so a caller that writes into its Buffer cannot change what the next reader
+      // (a signature check after a middleware, say) is given.
+      return encoding === undefined ? Buffer.from(this.#rawBody) : this.#rawBody.toString(encoding)
     }
     if (this.#complete || this.#cleanedUp) return resolveRaw()
     return new Promise(resolve => {

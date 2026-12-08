@@ -150,6 +150,16 @@ describe('Request.rawBody()', () => {
     expect(await closed.request.rawBody()).toBeNull()
   })
 
+  it('keeps the received bytes when a caller writes into a returned Buffer', async () => {
+    const {req, request} = build({headers: {'content-type': 'application/json'}})
+    req.end('{"a":1}')
+    const first = await request.rawBody()
+    first.fill(0)
+
+    expect((await request.rawBody()).toString('utf8')).toBe('{"a":1}')
+    expect(await request.rawBody('utf8')).toBe('{"a":1}')
+  })
+
   it('settles pending and later reads with null when the client leaves before the body ends', async () => {
     const {req, res, request} = build({headers: {'content-type': 'application/json'}})
     req.write('{"partial":')

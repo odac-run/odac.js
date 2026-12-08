@@ -12,7 +12,7 @@ Handling incoming data and sending structured responses.
 ## Core Rules
 1.  **Request Data**: 
     -   `Odac.request('key')`: Auto-detect GET/POST (Recommended).
-    -   `Odac.rawBody(encoding?)`: Async raw request body (`Buffer` by default, or decoded `string` when a valid `BufferEncoding` like `'utf8'` is passed). Use this for webhook HMAC signature verification (Stripe, GitHub, etc.) or non-JSON payloads — never re-serialize `await Odac.request()` or try to read `Odac.Request.req` manually (the stream is already consumed before controllers run). Returns `null` for `multipart/form-data` (case-insensitive media type), oversized `413` bodies, after response end, or when the client disconnects mid-body — check `Buffer.isBuffer(raw)` before hashing.
+    -   `Odac.rawBody(encoding?)`: Async raw request body (`Buffer` by default, or decoded `string` when a valid `BufferEncoding` like `'utf8'` is passed; each call returns a fresh copy, so read it once per request). Use this for webhook HMAC signature verification (Stripe, GitHub, etc.) or non-JSON payloads — never re-serialize `await Odac.request()` or try to read `Odac.Request.req` manually (the stream is already consumed before controllers run). Returns `null` for `multipart/form-data` (case-insensitive media type), oversized `413` bodies, after response end, or when the client disconnects mid-body — check `Buffer.isBuffer(raw)` before hashing.
     -   `Odac.Request.post('key')`: Targeted POST data.
     -   `Odac.Request.get('key')`: Targeted URL parameters.
 2.  **Metadata**: Access `Odac.Request.method`, `Odac.Request.ip`, `Odac.Request.header('name')`.

@@ -114,7 +114,7 @@ module.exports = async function (Odac) {
 
 Pass a Node.js `BufferEncoding` (e.g. `await Odac.rawBody('utf8')`) to receive a decoded string instead of a `Buffer`.
 
-*   Returns a `Buffer` by default, or a `string` when `encoding` is specified.
+*   Returns a `Buffer` by default, or a `string` when `encoding` is specified. Each call returns its own copy, so a middleware that changes the `Buffer` it received does not change what the controller reads; read it once and reuse the result for large bodies.
 *   Returns an empty `Buffer` (or `''` with an encoding) when the request has no body.
 *   Returns `null` for `multipart/form-data` uploads (streamed to disk, never buffered in memory), oversized bodies rejected with `413`, after the response ends, or when the client disconnects before sending the whole body. Check the result before using it, as the example does: passing `null` to `update()` throws.
 *   Throws `TypeError` if an invalid `encoding` is passed.
