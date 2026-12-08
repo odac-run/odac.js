@@ -75,6 +75,7 @@ describe('Auth messages and the magic-link mail language', () => {
         mail.send = () => Promise.resolve(true)
         return mail
       },
+      Ipc: {take: async () => ({taken: true, count: 1, window: 'w'}), giveBack: async () => true},
       Var: () => ({hash: () => '$scrypt$salt$hash'})
     }
     config.url = 'https://www.example.com'

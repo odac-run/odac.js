@@ -95,7 +95,8 @@ describe('Auth.login() throttling', () => {
   })
 
   it('counts every address of one IPv6 /64 as one IP', async () => {
-    for (let i = 0; i < 50; i++) await fail(makeAuth(`2001:db8:1:2::${i.toString(16)}`), `user${i}@example.com`)
+    global.Odac.Config.auth.loginMaxAttemptsPerIP = 3
+    for (let i = 0; i < 3; i++) await fail(makeAuth(`2001:db8:1:2::${i.toString(16)}`), `user${i}@example.com`)
 
     await expect(makeAuth('2001:db8:1:2:dead::1').loginThrottled({email: 'fresh@example.com', password: 'x'})).resolves.toBe(true)
     await expect(makeAuth('2001:db8:1:3::1').loginThrottled({email: 'fresh@example.com', password: 'x'})).resolves.toBe(false)
