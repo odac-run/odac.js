@@ -926,8 +926,9 @@ if (typeof window !== 'undefined') {
     #takeToken() {
       this.#token.hash = this.#token.hash.filter(n => n)
       const token = this.#token.hash.shift()
-      // Keep one token in reserve so the next caller rarely has to wait.
-      if (!this.#token.hash.length) this.#requestToken()
+      // Keep one token in reserve so the next caller rarely has to wait. Only after handing
+      // one out: when the request just failed, asking again at once doubles the failing traffic.
+      if (token && !this.#token.hash.length) this.#requestToken()
       return token
     }
 

@@ -127,11 +127,11 @@ describe('Odac.token()', () => {
       const b = window.Odac.tokenAsync()
       await flush()
       respond(sent[0], {})
-      // Both settle on the one answered request; the only other request is the background
-      // reserve refill, still unanswered, so no caller is waiting on a retry.
+      // Both settle on the one answered request, and no token was handed out, so no reserve
+      // refill is sent either: a failing endpoint is asked once, not twice.
       const tokens = await Promise.all([a, b])
       expect(tokens).toEqual([undefined, undefined])
-      expect(sent.slice(1).every(x => x.status === 0)).toBe(true)
+      expect(sent).toHaveLength(1)
     })
 
     test('resolves undefined when the token request fails', async () => {
@@ -140,7 +140,7 @@ describe('Odac.token()', () => {
       sent[0].status = 500
       sent[0].onload()
       expect(await a).toBeUndefined()
-      expect(sent.slice(1).every(x => x.status === 0)).toBe(true)
+      expect(sent).toHaveLength(1)
     })
 
     test('concurrent Odac.get calls on a fresh page never send _token=undefined', async () => {
