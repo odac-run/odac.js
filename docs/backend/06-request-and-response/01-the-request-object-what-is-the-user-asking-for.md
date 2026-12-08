@@ -95,15 +95,16 @@ Use `Odac.rawBody()` (or `Odac.Request.rawBody()`) to access the exact, unmodifi
 const crypto = require('crypto')
 
 module.exports = async function (Odac) {
-  const raw = await Odac.rawBody() // Buffer by default
-  const signature = Odac.Request.header('x-hub-signature-256') || ''
-  const expected = 'sha256=' + crypto.createHmac('sha256', Odac.env('WEBHOOK_SECRET')).update(raw).digest('hex')
+  const raw = await Odac.rawBody() // Buffer by default, null for multipart uploads
+  if (!Buffer.isBuffer(raw)) return Odac.abort(415)
 
-  const valid =
-    signature.length === expected.length &&
-    crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))
+  // Expect exactly "sha256=" + 64 hex digits, then compare the 32 decoded bytes.
+  const match = /^sha256=([0-9a-f]{64})$/i.exec(Odac.Request.header('x-hub-signature-256') || '')
+  if (!match) return Odac.abort(401)
+  const received = Buffer.from(match[1], 'hex')
+  const expected = crypto.createHmac('sha256', Odac.env('WEBHOOK_SECRET')).update(raw).digest()
 
-  if (!valid) return Odac.abort(401)
+  if (!crypto.timingSafeEqual(received, expected)) return Odac.abort(401)
 
   // Parsed JSON fields are still available via Odac.request()
   const payload = await Odac.request()
@@ -115,7 +116,7 @@ Pass a Node.js `BufferEncoding` (e.g. `await Odac.rawBody('utf8')`) to receive a
 
 *   Returns a `Buffer` by default, or a `string` when `encoding` is specified.
 *   Returns an empty `Buffer` (or `''` with an encoding) when the request has no body.
-*   Returns `null` for `multipart/form-data` uploads (streamed to disk, never buffered in memory), oversized bodies rejected with `413`, or after the response ends.
+*   Returns `null` for `multipart/form-data` uploads (streamed to disk, never buffered in memory), oversized bodies rejected with `413`, after the response ends, or when the client disconnects before sending the whole body. Check the result before using it, as the example does: passing `null` to `update()` throws.
 *   Throws `TypeError` if an invalid `encoding` is passed.
 
 ### Request Headers
