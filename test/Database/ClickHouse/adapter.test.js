@@ -67,6 +67,19 @@ describe('ClickHouseAdapter', () => {
     expect(mockCommand).not.toHaveBeenCalled()
   })
 
+  it('treats a read behind leading comments as a read', async () => {
+    const a = new ClickHouseAdapter({}, 'k')
+    mockQuery.mockResolvedValue({json: async () => [{one: 1}]})
+    const reads = ['-- daily totals\nSELECT 1', '/* report */ SELECT 1', '/* a */\n-- b\n  WITH x AS (1) SELECT x']
+    for (const sql of reads) expect(await a.raw(sql)).toEqual([{one: 1}])
+    expect(mockQuery).toHaveBeenCalledTimes(3)
+    expect(mockCommand).not.toHaveBeenCalled()
+
+    await a.raw('-- not a read\nDROP TABLE t')
+    await a.raw('/* SELECT */ DROP TABLE t')
+    expect(mockCommand).toHaveBeenCalledTimes(2)
+  })
+
   it('batch-inserts rows and no-ops on empty input', async () => {
     const a = new ClickHouseAdapter({}, 'k')
     await a.insert('events', [{a: 1}, {a: 2}])
