@@ -48,6 +48,7 @@ ODAC uses a **server-driven part diffing** system during AJAX navigation. Unders
 | Part removed on new page | DOM element content cleared |
 | Skeleton changed | No part rendered: answers `{skeletonChanged: true}` without `X-Odac-Page`, uncached; the browser reloads the full document |
 | `content` part | **Always** re-rendered (URL-dependent by nature) |
+| Caching (`Odac.cache()`) | A navigation answer sends `Vary: X-Odac, X-Odac-Lang, X-Odac-Skeleton, X-Odac-Load, X-Odac-Parts`, so a browser/CDN reuses it only for the same client state; do not strip these headers in a custom proxy |
 
 ### Force-refresh a part
 If a part's view path stays the same but its rendered output changes per request (e.g. a sidebar with an active menu state):

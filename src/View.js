@@ -219,7 +219,11 @@ class View {
       // analytics counts such a response as a pageview), so it must never be set on an answer
       // that makes the browser load the full document, which is counted on its own.
       this.#odac.Request.header('X-Odac-Page', this.#odac.Request.page || '')
-      this.#languageHeaders(served, ['X-Odac', 'X-Odac-Lang'])
+      // Every request header that shapes this body is listed, so a browser or CDN honouring an
+      // Odac.cache() TTL never hands one client's parts to another client that holds a
+      // different skeleton (X-Odac-Skeleton), asked for other parts (X-Odac-Load) or already
+      // has other parts (X-Odac-Parts).
+      this.#languageHeaders(served, ['X-Odac', 'X-Odac-Lang', 'X-Odac-Skeleton', 'X-Odac-Load', 'X-Odac-Parts'])
 
       // A re-rendered part replaces the stack markers it contains; the browser inserts this
       // response's pushes into them (and into the markers it already has) from `stacks`.
