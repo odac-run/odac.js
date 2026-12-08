@@ -209,8 +209,17 @@ class WriteBuffer {
     if (cap > 0 && batch.length > 1) toQueue = Math.max(0, Math.min(batch.length, cap - (await Odac.Ipc.llen(key))))
 
     let length = 0
-    for (let i = 0; i < toQueue; i += RPUSH_CHUNK) {
-      length = await Odac.Ipc.rpush(key, ...batch.slice(i, Math.min(i + RPUSH_CHUNK, toQueue)))
+    let pushed = false
+    try {
+      for (let i = 0; i < toQueue; i += RPUSH_CHUNK) {
+        length = await Odac.Ipc.rpush(key, ...batch.slice(i, Math.min(i + RPUSH_CHUNK, toQueue)))
+        pushed = true
+      }
+    } catch (error) {
+      // Chunks already pushed are queued for good: index them, or no flush or checkpoint
+      // would see them until another insert reached this table.
+      if (pushed) await Odac.Ipc.sadd('wb:idx:queues', queueKey).catch(() => {})
+      throw error
     }
     if (toQueue > 0) await Odac.Ipc.sadd('wb:idx:queues', queueKey)
     if (cap > 0 && (toQueue < batch.length || length >= cap)) this._markOverflow(queueKey, table, Math.max(length, cap))
@@ -244,7 +253,9 @@ class WriteBuffer {
   /**
    * Inserts rows past the queue cap, so neither a dead database nor a lagging flush
    * grows the queue further. Buffering resumes once the queue length drops below the cap.
-   * Rows go in insertBatchSize chunks, each one statement.
+   * Rows go in insertBatchSize chunks, each one statement, inside one transaction so a failing
+   * chunk leaves none of the rows inserted and the caller can retry the call as a whole.
+   * ClickHouse has no transactions: there each chunk is atomic on its own.
    */
   async _insertDirect(connection, table, rows) {
     const knex = this._connections?.[connection]
@@ -252,10 +263,14 @@ class WriteBuffer {
     const size = this._config.insertBatchSize
     const isClickHouse = this._dialect(knex) === 'clickhouse'
     try {
-      for (let i = 0; i < rows.length; i += size) {
-        const chunk = rows.slice(i, i + size)
-        if (isClickHouse) await knex.insert(table, chunk)
-        else await knex(table).insert(chunk)
+      if (isClickHouse) {
+        for (let i = 0; i < rows.length; i += size) await knex.insert(table, rows.slice(i, i + size))
+      } else if (rows.length <= size) {
+        await knex(table).insert(rows)
+      } else {
+        await knex.transaction(async trx => {
+          for (let i = 0; i < rows.length; i += size) await trx(table).insert(rows.slice(i, i + size))
+        })
       }
     } catch (error) {
       throw new Error(`[WriteBuffer] Insert queue for ${table} is full and the direct insert failed: ${error?.message ?? error}`, {
