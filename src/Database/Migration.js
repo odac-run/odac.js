@@ -549,8 +549,11 @@ class Migration {
     // the column list arrived as the string '{a,b}', every index read as column-less, and the
     // diff re-added (and failed to drop) every index on every start. Casting to text yields a
     // text[] the driver parses.
-    // Expression and partial indexes are skipped: the schema DSL cannot declare them, so they
-    // are never "undeclared" and the diff must not drop them (they come from migration files).
+    // Expression, partial and covering (INCLUDE) indexes are skipped: the schema DSL cannot
+    // declare them, so they are never "undeclared" and the diff must not drop them (they come
+    // from migration files). indkey lists INCLUDE columns after the key ones, so a covering
+    // index on (a) INCLUDE (b) would otherwise read as an index on (a, b) and stop a declared
+    // (a, b) index from being created.
     // A unique index that backs a UNIQUE constraint is flagged so a drop removes the constraint.
     const result = await knex.raw(
       `
@@ -570,6 +573,7 @@ class Migration {
         AND ix.indisprimary = false
         AND ix.indexprs IS NULL
         AND ix.indpred IS NULL
+        AND ix.indnkeyatts = ix.indnatts
       GROUP BY i.relname, ix.indisunique, ix.indexrelid
     `,
       [tableName]
@@ -975,7 +979,7 @@ class Migration {
     // Separate primary key alter ops — PostgreSQL's ALTER COLUMN via Knex emits
     // DROP NOT NULL before SET NOT NULL, which PG rejects on PK columns (42P16).
     // These must be handled with raw ALTER COLUMN ... TYPE ... USING instead.
-    const isPG = knex.client?.config?.client === 'pg' || knex.client?.config?.client === 'postgresql'
+    const isPG = PG_CLIENTS.has(this._dialect(knex))
     const pkAlterOps = isPG ? columnOps.filter(op => op.type === 'alter_column' && op.definition.primary) : []
     const batchOps = isPG ? columnOps.filter(op => !(op.type === 'alter_column' && op.definition.primary)) : columnOps
 
@@ -1956,13 +1960,14 @@ class Migration {
    * @returns {Promise<string[]>} Table name list
    */
   async _listTables(knex) {
-    const client = knex.client.config.client
+    const client = this._dialect(knex)
 
     if (client === 'mysql2' || client === 'mysql') {
       const [rows] = await knex.raw('SHOW TABLES')
       return rows.map(row => Object.values(row)[0])
-    } else if (client === 'pg') {
-      const result = await knex.raw("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+    } else if (PG_CLIENTS.has(client)) {
+      // The schema introspection reads (current_schema()), not a fixed 'public'.
+      const result = await knex.raw('SELECT tablename FROM pg_tables WHERE schemaname = current_schema()')
       return result.rows.map(r => r.tablename)
     } else if (client === 'sqlite3') {
       const rows = await knex.raw("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
