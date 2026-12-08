@@ -154,7 +154,47 @@ describe('Route.init() hot reload', () => {
     ])
   })
 
-  it('does not retry a class that failed on its first load until it is saved again', async () => {
+  it('loads a class and a middleware once the dependency they failed on is added', async () => {
+    const {results, errors} = await run(`[
+      {files: [['class/Shop.js', "module.exports = require('../lib/price')"], ['middleware/mw.js', "module.exports = require('../lib/guard')"], ['route/www.js', 'module.exports = () => {}']],
+       check: (r, Odac) => [!!Odac.Route.class.Shop, !!r.middlewares.mw]},
+      {files: [],
+       check: (r, Odac) => [!!Odac.Route.class.Shop, !!r.middlewares.mw]},
+      {files: [['lib/price.js', 'module.exports = {v: 1}'], ['lib/guard.js', 'module.exports = () => true']],
+       check: (r, Odac) => [Odac.Route.class.Shop?.module.v, typeof r.middlewares.mw?.handler]}
+    ]`)
+    expect(results).toEqual([
+      [false, false],
+      [false, false],
+      [1, 'function']
+    ])
+    expect(errors.filter(e => e.includes('Failed to load class'))).toHaveLength(1)
+    expect(errors.filter(e => e.includes('Failed to load middleware'))).toHaveLength(1)
+  })
+
+  it('replaces the previous class once the dependency an edit needs is added', async () => {
+    const {results} = await run(`[
+      {files: [['class/Shop.js', 'module.exports = {v: 1}'], ['route/www.js', 'module.exports = () => {}']],
+       check: (r, Odac) => Odac.Route.class.Shop.module.v},
+      {files: [['class/Shop.js', "module.exports = require('../lib/price')"]],
+       check: (r, Odac) => Odac.Route.class.Shop.module.v},
+      {files: [['lib/price.js', 'module.exports = {v: 2}']],
+       check: (r, Odac) => Odac.Route.class.Shop.module.v}
+    ]`)
+    expect(results).toEqual([1, 1, 2])
+  })
+
+  it('logs a class failure again only when the error changes', async () => {
+    const {errors} = await run(`[
+      {files: [['class/Shop.js', 'module.exports = ('], ['route/www.js', 'module.exports = () => {}']], check: () => 0},
+      {files: [], check: () => 0},
+      {files: [['class/Shop.js', "module.exports = require('../lib/missing')"]], check: () => 0},
+      {files: [], check: () => 0}
+    ]`)
+    expect(errors.filter(e => e.includes('Failed to load class'))).toHaveLength(2)
+  })
+
+  it('logs a class that keeps failing only once', async () => {
     const {results, errors} = await run(`[
       {files: [['class/Shop.js', 'module.exports = ('], ['route/www.js', 'module.exports = () => {}']],
        check: (r, Odac) => !!Odac.Route.class.Shop},

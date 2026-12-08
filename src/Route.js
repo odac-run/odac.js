@@ -56,8 +56,9 @@ class Route {
   #queuedCycle = null
   #devReload = null
   #reloadTimer = null
-  // mtime of a file that failed to load before any version of it loaded, so the same broken
-  // save is not retried (and logged) every cycle.
+  // Last failure of a class or middleware file, as {mtime, message}. The file is retried every
+  // cycle, since the cause may be a module it requires rather than the file itself; this
+  // record only keeps the same failure from being logged again.
   #failedLoads = new Map()
   #wsServer = new WebSocketServer()
   #configCache = {}
@@ -517,11 +518,12 @@ class Route {
       try {
         stat = await fsPromises.stat(path)
       } catch {
+        this.#failedLoads.delete(path)
         continue
       }
       const mtime = stat.mtimeMs
       const loaded = this.middlewares[name]
-      if ((loaded?.mtime ?? this.#failedLoads.get(path)) >= mtime) continue
+      if (!this.#needsLoad(path, loaded, mtime)) continue
 
       try {
         delete require.cache[require.resolve(path)]
@@ -529,11 +531,8 @@ class Route {
         this.#failedLoads.delete(path)
       } catch (err) {
         // A file saved mid-edit must not stop hot reload; the previous handler stays until
-        // the file loads again (mtime is recorded so the same broken save is not retried).
-        if (loaded) loaded.mtime = mtime
-        else this.#failedLoads.set(path, mtime)
-        console.error(`\x1b[31m[Odac]\x1b[0m Failed to load middleware: \x1b[33m${path}\x1b[0m`)
-        console.error(`\x1b[31m[Odac]\x1b[0m ${err.message}`)
+        // the file loads again.
+        this.#reportLoadFailure('middleware', path, mtime, err)
       }
     }
   }
@@ -626,10 +625,11 @@ class Route {
       try {
         stat = await fsPromises.stat(filePath)
       } catch {
+        this.#failedLoads.delete(filePath)
         continue
       }
       const loaded = Odac.Route.class[name]
-      if ((loaded?.mtime ?? this.#failedLoads.get(filePath)) >= stat.mtimeMs) continue
+      if (!this.#needsLoad(filePath, loaded, stat.mtimeMs)) continue
 
       // Inside the try: an editor that saves by replacing the file can remove it between
       // stat() and require.resolve().
@@ -638,12 +638,31 @@ class Route {
         Odac.Route.class[name] = {path: filePath, mtime: stat.mtimeMs, module: require(filePath)}
         this.#failedLoads.delete(filePath)
       } catch (err) {
-        if (loaded) loaded.mtime = stat.mtimeMs
-        else this.#failedLoads.set(filePath, stat.mtimeMs)
-        console.error(`\x1b[31m[Odac]\x1b[0m Failed to load class: \x1b[33m${filePath}\x1b[0m`)
-        console.error(`\x1b[31m[Odac]\x1b[0m ${err.message}`)
+        this.#reportLoadFailure('class', filePath, stat.mtimeMs, err)
       }
     }
+  }
+
+  /**
+   * Whether a class or middleware file has to be required this cycle.
+   * Why: a file whose last load failed is retried even when its own mtime is unchanged,
+   * because the failure may come from a module it requires that has since been added or fixed.
+   */
+  #needsLoad(path, loaded, mtime) {
+    return this.#failedLoads.has(path) || !(loaded?.mtime >= mtime)
+  }
+
+  /**
+   * Records a failed class or middleware load and logs it unless it repeats the last failure.
+   * Why: failed files are retried every cycle (every 5 s in debug), so logging each retry would
+   * bury the one error that matters; a new save or a different error is logged again.
+   */
+  #reportLoadFailure(kind, path, mtime, err) {
+    const last = this.#failedLoads.get(path)
+    this.#failedLoads.set(path, {mtime, message: err.message})
+    if (last?.mtime === mtime && last.message === err.message) return
+    console.error(`\x1b[31m[Odac]\x1b[0m Failed to load ${kind}: \x1b[33m${path}\x1b[0m`)
+    console.error(`\x1b[31m[Odac]\x1b[0m ${err.message}`)
   }
 
   /**

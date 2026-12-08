@@ -42,6 +42,8 @@ Part refreshes keep the scroll position and do not add a history entry. `Odac.ac
 
 Where `fs.watch` reports nothing (some network or VM mounts), the server still picks up code changes within 5 seconds, but the browser is not notified; refresh it yourself.
 
+A file that fails to load, such as a half-saved edit, keeps its previous version and its error is logged. A class or middleware that failed is retried every 5 seconds, so adding a module it was missing loads it without saving the file again; the same error is logged only once.
+
 ### Production Build (`build`)
 
 Prepare your application for production deployment. This command compiles and modifies your assets for optimal performance.
