@@ -86,9 +86,10 @@ module.exports = {
           groupBy: 'type',
           commitGroupsSort: (a, b) => (a.title > b.title ? 1 : -1),
           commitsSort: ['scope', 'subject'],
-          headerPartial: '',
+          // Each release block opens with its version, so CHANGELOG.md readers can tell releases apart.
+          headerPartial: '## v{{version}} ({{date}})\n\n',
           commitPartial: '- {{#if scope}}**{{scope}}:** {{/if}}{{subject}}\n',
-          mainTemplate: `
+          mainTemplate: `{{> header}}
 {{#if commitGroups}}
 {{#each commitGroups}}
 ### {{title}}
