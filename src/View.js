@@ -68,9 +68,13 @@ class View {
   #helpers
   // `once` blocks and stack pushes of this response (see Component.createState()).
   #state = Component.createState()
+  // Dev reload update number, read before any view file so a change saved while this page
+  // renders is replayed to it rather than lost (debug mode only).
+  #devVersion = null
 
   constructor(odac) {
     this.#odac = odac
+    if (odac.Config?.debug) this.#devVersion = global.Odac?.Route?.devVersion ?? null
 
     if (!global.Odac?.View?.EarlyHints) {
       const config = odac.Config?.earlyHints
@@ -537,7 +541,7 @@ class View {
       }
       // Tells odac.js to listen for dev reload changes; the endpoint exists only in debug mode.
       if (this.#odac.Config?.debug && !attrs.includes('data-odac-dev')) {
-        updates.push('data-odac-dev')
+        updates.push(this.#devVersion === null ? 'data-odac-dev' : `data-odac-dev="${this.#devVersion}"`)
       }
 
       // Embed current parts manifest for client-side diffing on first load

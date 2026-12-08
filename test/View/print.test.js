@@ -364,6 +364,19 @@ describe('View.print()', () => {
       expect(await render(true)).toMatch(/^<html lang="en" data-odac-skeleton="devmark\d+" data-odac-page="" data-odac-dev>/)
     })
 
+    it('stamps the dev reload update number the page was rendered at', async () => {
+      const previous = global.Odac
+      global.Odac = {...previous, Route: {devVersion: 7}}
+      try {
+        // The number is read when the view is created, at the start of the request.
+        mockOdac.Config.debug = true
+        view = new View(mockOdac)
+        expect(await render(true)).toMatch(/ data-odac-dev="7">/)
+      } finally {
+        global.Odac = previous
+      }
+    })
+
     it('leaves production pages unmarked', async () => {
       expect(await render(false)).not.toContain('data-odac-dev')
     })

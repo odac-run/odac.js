@@ -235,6 +235,71 @@ describe('DevReload', () => {
     for (const watcher of Object.values(watchers)) expect(watcher.close).toHaveBeenCalled()
   })
 
+  describe('updates missed while a page loads', () => {
+    const tab = v => {
+      const sent = []
+      const Odac = {
+        Request: {data: {get: v === undefined ? {} : {v}}},
+        stream: input =>
+          input(
+            m => sent.push(m),
+            () => {}
+          )
+      }
+      return {Odac, sent}
+    }
+
+    const save = async (dir, file) => {
+      watchers[dir].listener('change', file)
+      await flush()
+    }
+
+    it('numbers every update sent, with or without a tab connected', async () => {
+      const dev = new DevReload({root: '/app', reload: jest.fn(), watch, debounce: 5})
+      dev.start()
+      expect(dev.version).toBe(0)
+      await save('view', 'content/home.html')
+      await save('view', 'css/ignored.css')
+      expect(dev.version).toBe(1)
+      dev.stop()
+    })
+
+    it('replays the merged updates a page rendered earlier has not seen', async () => {
+      const dev = new DevReload({root: '/app', reload: jest.fn(), watch, debounce: 5})
+      dev.start()
+      await save('view', 'content/home.html')
+      await save('public', 'assets/css/app.css')
+      await save('view', 'header/nav.html')
+
+      const late = tab('1')
+      dev.connect(late.Odac)
+      expect(late.sent).toEqual([{css: ['/assets/css/app.css'], parts: ['header']}])
+      dev.stop()
+    })
+
+    it('sends nothing to a page that is up to date or carries no number', async () => {
+      const dev = new DevReload({root: '/app', reload: jest.fn(), watch, debounce: 5})
+      dev.start()
+      await save('view', 'content/home.html')
+      for (const v of ['1', undefined, 'abc', '-1', '1e3']) {
+        const page = tab(v)
+        dev.connect(page.Odac)
+        expect(page.sent).toEqual([])
+      }
+      dev.stop()
+    })
+
+    it('reloads a page from an earlier server process or further behind than the history', async () => {
+      const dev = new DevReload({root: '/app', reload: jest.fn(), watch, debounce: 1})
+      dev.start()
+      expect(dev.missed(3)).toEqual({reload: true})
+      for (let i = 0; i < 40; i++) await save('view', 'content/home.html')
+      expect(dev.missed(0)).toEqual({reload: true})
+      expect(dev.missed(dev.version - 1)).toEqual({parts: ['content']})
+      dev.stop()
+    })
+  })
+
   it('reports real changes through fs.watch', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'odac-dev-'))
     fs.mkdirSync(path.join(root, 'view/content'), {recursive: true})

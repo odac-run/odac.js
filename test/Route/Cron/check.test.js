@@ -37,6 +37,34 @@ describe('Cron.check()', () => {
   // Advance past the 60s "recently updated" guard so a freshly registered job runs.
   const advancePastGuard = (seconds = 61) => jest.setSystemTime(T0 + seconds * 1000)
 
+  it('clear() returns the jobs of a route file and restore() puts them back', async () => {
+    const kept = jest.fn()
+    const other = jest.fn()
+    global.Odac.Route.buff = 'www'
+    cron.job(kept)
+    global.Odac.Route.buff = 'api'
+    cron.job(other)
+    global.Odac.Route.buff = null
+
+    const removed = cron.clear('www')
+    expect(removed).toHaveLength(1)
+    advancePastGuard()
+    cron.check()
+    await flush()
+    expect(kept).not.toHaveBeenCalled()
+    expect(other).toHaveBeenCalledTimes(1)
+
+    cron.restore(removed)
+    advancePastGuard(122)
+    cron.check()
+    await flush()
+    expect(kept).toHaveBeenCalledTimes(1)
+  })
+
+  it('clear() without a route removes nothing', () => {
+    expect(cron.clear(null)).toEqual([])
+  })
+
   it('catches an async job rejection instead of letting it go unhandled', async () => {
     cron.job(async () => {
       throw new Error('async boom')

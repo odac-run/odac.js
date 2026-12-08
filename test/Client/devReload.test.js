@@ -25,7 +25,7 @@ describe('odac.js dev reload', () => {
     return node
   }
 
-  const setup = ({dev = true, eventSource = true, navigate = ['header', 'content'], stylesheets = []} = {}) => {
+  const setup = ({dev = true, version = '', eventSource = true, navigate = ['header', 'content'], stylesheets = []} = {}) => {
     jest.resetModules()
     xhrs = []
     parts = Object.fromEntries(navigate.map(name => [name, element(name)]))
@@ -34,7 +34,7 @@ describe('odac.js dev reload', () => {
 
     const document = {
       readyState: 'complete',
-      documentElement: {dataset: dev ? {odacDev: '', odacParts: JSON.stringify({header: 'main', content: 'home'})} : {}},
+      documentElement: {dataset: dev ? {odacDev: version, odacParts: JSON.stringify({header: 'main', content: 'home'})} : {}},
       cookie: '',
       title: '',
       addEventListener: jest.fn(),
@@ -138,6 +138,16 @@ describe('odac.js dev reload', () => {
   describe('connection', () => {
     it('listens to /_odac/dev on a page marked with data-odac-dev', () => {
       setup()
+      expect(win.EventSource).toHaveBeenCalledWith('/_odac/dev')
+    })
+
+    it('sends the update number the page was rendered at', () => {
+      setup({version: '12'})
+      expect(win.EventSource).toHaveBeenCalledWith('/_odac/dev?v=12')
+    })
+
+    it('ignores an update number that is not a plain integer', () => {
+      setup({version: '1&x=2'})
       expect(win.EventSource).toHaveBeenCalledWith('/_odac/dev')
     })
 

@@ -1,5 +1,6 @@
 const fsPromises = require('fs').promises
 const path = require('path')
+const {isBeingWritten} = require('./Route/SourceFile.js')
 
 // The events the framework fires, by hook file. Hooks are a closed set with documented
 // contracts, not a general event bus: a file or export outside this list is reported at load
@@ -39,7 +40,16 @@ class Hook {
       const filePath = path.join(dir, file)
       seen.add(name)
 
-      const {mtimeMs: mtime} = await fsPromises.stat(filePath)
+      // An atomic save can remove the file for a moment, and a save in progress leaves it empty:
+      // both keep the loaded handlers (a veto hook must not lapse) until the next cycle.
+      let stat
+      try {
+        stat = await fsPromises.stat(filePath)
+      } catch {
+        continue
+      }
+      if (isBeingWritten(stat)) continue
+      const mtime = stat.mtimeMs
       const current = Hook.#modules[name]
       if (current && current.path === filePath && current.mtime >= mtime) continue
 

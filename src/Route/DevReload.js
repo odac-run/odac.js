@@ -4,6 +4,8 @@ const path = require('path')
 // Saves arrive as bursts (write + rename + chmod, formatters, Tailwind rebuilding after a view
 // edit). One window collects a burst into a single message for the browser.
 const DEBOUNCE_MS = 100
+// Updates kept for tabs that connect late. A page further behind than this reloads.
+const HISTORY = 32
 
 // Directories whose files run on the server: a change reloads them before the browser refreshes.
 const SERVER_DIRS = ['route', 'controller', 'class', 'middleware', 'hook']
@@ -21,6 +23,10 @@ const IGNORED = /(?:^|\/)\.|~$|\.(?:swp|swx|swo|tmp)$|(?:^|\/)\d+$/
  * and tells the page the least it must do: swap a stylesheet, re-render the changed part
  * through the AJAX navigation path, or reload the page. Only part names and public CSS URLs
  * leave the server, never server-side file paths.
+ *
+ * Every update is numbered. A page carries the number it was rendered at and sends it when it
+ * connects, so updates sent while it was loading (a stylesheet Tailwind finished after a reload
+ * began) are replayed instead of lost.
  */
 class DevReload {
   #root
@@ -32,6 +38,8 @@ class DevReload {
   #pending = null
   #timer = null
   #flushing = Promise.resolve()
+  #version = 0
+  #history = []
 
   /**
    * @param {object} options
@@ -126,15 +134,56 @@ class DevReload {
 
   /**
    * Serves the `/_odac/dev` event stream one browser tab listens to.
+   * Why `?v=`: the page reports the update number it was rendered at (see `version`), and the
+   * updates it missed before its stream opened are sent first.
    * @param {object} Odac Request-scoped Odac instance.
    * @returns {import('../Stream.js')}
    */
   connect(Odac) {
+    const raw = Odac.Request?.data?.get?.v
+    const since = typeof raw === 'string' && /^\d{1,15}$/.test(raw) ? Number(raw) : null
     return Odac.stream((send, close) => {
       const client = {send, close}
       this.#clients.add(client)
+      const missed = since === null ? null : this.missed(since)
+      if (missed) send(missed)
       return () => this.#clients.delete(client)
     })
+  }
+
+  /**
+   * Number of the last update sent to the browser.
+   * Why: a page is stamped with it when rendering starts, so a change saved while the page loads
+   * is still delivered once its stream connects.
+   */
+  get version() {
+    return this.#version
+  }
+
+  /**
+   * The update a page rendered at `since` has to apply to catch up, or null if none.
+   * Why: updates are pushed only to tabs connected at the time; this replays the rest. A page
+   * from an earlier server process, or further behind than the kept history, reloads.
+   * @param {number} since Update number the page was rendered at.
+   * @returns {{reload: true}|{css?: string[], parts?: string[]|'*'}|null}
+   */
+  missed(since) {
+    if (since === this.#version) return null
+    if (since > this.#version || since < this.#history[0].version - 1) return {reload: true}
+    const merged = DevReload.#empty()
+    for (const {version, pending} of this.#history) {
+      if (version <= since) continue
+      merged.reload ||= pending.reload
+      merged.server ||= pending.server
+      merged.all ||= pending.all
+      for (const name of pending.parts) merged.parts.add(name)
+      for (const url of pending.css) merged.css.add(url)
+    }
+    return DevReload.message(merged)
+  }
+
+  static #empty() {
+    return {reload: false, server: false, all: false, parts: new Set(), css: new Set()}
   }
 
   /** Number of connected browser tabs. */
@@ -146,7 +195,7 @@ class DevReload {
     const change = DevReload.classify(dir, file)
     if (!change) return
 
-    const pending = (this.#pending ??= {reload: false, server: false, all: false, parts: new Set(), css: new Set()})
+    const pending = (this.#pending ??= DevReload.#empty())
     if (change.type === 'reload') pending.reload = true
     else if (change.type === 'server') pending.server = true
     else if (change.type === 'parts') pending.all = true
@@ -177,7 +226,10 @@ class DevReload {
     }
 
     const message = DevReload.message(pending)
-    if (!message || this.#clients.size === 0) return
+    if (!message) return
+    this.#version++
+    this.#history.push({version: this.#version, pending})
+    if (this.#history.length > HISTORY) this.#history.shift()
     for (const client of this.#clients) client.send(message)
   }
 
