@@ -202,27 +202,32 @@ class WriteBuffer {
       this._overflowing.delete(queueKey)
     }
 
-    // An array fills only the room left under the cap; the rest goes straight to the database,
-    // exactly where the same rows passed one call at a time would have gone. A single row skips
-    // the extra llen round trip and is checked after its push, as before.
-    let toQueue = batch.length
-    if (cap > 0 && batch.length > 1) toQueue = Math.max(0, Math.min(batch.length, cap - (await Odac.Ipc.llen(key))))
-
+    // Rows fill only the room left under the cap, read and filled in one atomic step per chunk
+    // so concurrent producers cannot push the queue past it together; the rest goes straight
+    // to the database, exactly where the same rows passed one call at a time would have gone.
     let length = 0
-    let pushed = false
+    let queued = 0
     try {
-      for (let i = 0; i < toQueue; i += RPUSH_CHUNK) {
-        length = await Odac.Ipc.rpush(key, ...batch.slice(i, Math.min(i + RPUSH_CHUNK, toQueue)))
-        pushed = true
+      for (let i = 0; i < batch.length; i += RPUSH_CHUNK) {
+        const chunk = batch.slice(i, i + RPUSH_CHUNK)
+        if (cap > 0) {
+          const result = await Odac.Ipc.rpushCapped(key, cap, ...chunk)
+          length = result.length
+          queued += result.pushed
+          if (result.pushed < chunk.length) break
+        } else {
+          length = await Odac.Ipc.rpush(key, ...chunk)
+          queued += chunk.length
+        }
       }
     } catch (error) {
       // Chunks already pushed are queued for good: index them, or no flush or checkpoint
       // would see them until another insert reached this table.
-      if (pushed) await Odac.Ipc.sadd('wb:idx:queues', queueKey).catch(() => {})
+      if (queued > 0) await Odac.Ipc.sadd('wb:idx:queues', queueKey).catch(() => {})
       throw error
     }
-    if (toQueue > 0) await Odac.Ipc.sadd('wb:idx:queues', queueKey)
-    if (cap > 0 && (toQueue < batch.length || length >= cap)) this._markOverflow(queueKey, table, Math.max(length, cap))
+    if (queued > 0) await Odac.Ipc.sadd('wb:idx:queues', queueKey)
+    if (cap > 0 && length >= cap) this._markOverflow(queueKey, table, length)
 
     // Auto-flush when queue exceeds threshold. One at a time per process: while the database
     // rejects the batch, every further insert would otherwise start another full attempt.
@@ -235,7 +240,7 @@ class WriteBuffer {
         .finally(() => (this._autoFlushing = false))
     }
 
-    if (toQueue < batch.length) return this._insertDirect(connection, table, batch.slice(toQueue))
+    if (queued < batch.length) return this._insertDirect(connection, table, batch.slice(queued))
     return true
   }
 

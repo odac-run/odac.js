@@ -136,6 +136,14 @@ describe('WriteBuffer.insert() with an array of rows', () => {
     expect(await db('events').count({n: '*'})).toEqual([{n: 1000}])
   })
 
+  it('keeps concurrent arrays within maxQueueLength and inserts the rest directly', async () => {
+    await setup({maxQueueLength: 50})
+    await Promise.all(Array.from({length: 8}, (_, i) => writeBuffer.insert('default', 'events', rows(20, `w${i}-`))))
+
+    expect(await queued('events')).toHaveLength(50)
+    expect(await db('events').count({n: '*'})).toEqual([{n: 110}])
+  })
+
   it('auto-flushes once the array pushes the queue past maxQueueSize', async () => {
     await setup({maxQueueSize: 5, maxQueueLength: 0})
     await writeBuffer.insert('default', 'events', rows(6))

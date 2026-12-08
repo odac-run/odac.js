@@ -74,6 +74,18 @@ const LSETTLE =
   'pos = pos + count end ' +
   'return 1'
 
+// rpushCapped(): KEYS = list; ARGV = cap, then the items. Appends the leading items that fit
+// under the cap and returns {pushed, length}. Items go in slices of 1000 (see LSETTLE).
+const RPUSH_CAPPED =
+  "local len = redis.call('LLEN', KEYS[1]) " +
+  'local n = math.min(math.max(tonumber(ARGV[1]) - len, 0), #ARGV - 1) ' +
+  'local j = 0 ' +
+  'while j < n do ' +
+  'local last = math.min(j + 1000, n) ' +
+  "redis.call('RPUSH', KEYS[1], unpack(ARGV, j + 2, last + 1)) " +
+  'j = last end ' +
+  'return {n, len + n}'
+
 // Redis key holding the id of a take() counter's current window.
 const windowKey = key => `${key}:w`
 
@@ -290,6 +302,32 @@ class Ipc extends EventEmitter {
       return this.redis.rPush(key, serialized)
     }
     return this._sendMemory('rpush', {key, items})
+  }
+
+  /**
+   * Appends the leading items that fit under `cap`, as one atomic step.
+   * Why: a bounded queue checked with llen() and then filled with rpush() lets concurrent
+   * producers all read the same length and together push far past the bound. Here the length
+   * is read and the items appended in one step, so the list never exceeds `cap` through this
+   * method; the caller decides what to do with the items that did not fit (`items.slice(pushed)`).
+   * Redis: one Lua script. Memory: one action on the primary.
+   *
+   * @param {string} key
+   * @param {number} cap - Largest list length to fill up to (integer >= 1)
+   * @param {...*} items - Items to append, in order
+   * @returns {Promise<{pushed: number, length: number}>} Items appended and the list length after
+   * @throws {TypeError} When `cap` is not an integer >= 1.
+   */
+  async rpushCapped(key, cap, ...items) {
+    if (!Number.isInteger(cap) || cap < 1) throw new TypeError('ODAC: Ipc.rpushCapped() cap must be an integer >= 1')
+    if (this.config.driver === 'redis') {
+      const [pushed, length] = await this.redis.eval(RPUSH_CAPPED, {
+        keys: [key],
+        arguments: [String(cap), ...items.map(i => JSON.stringify(i))]
+      })
+      return {pushed: Number(pushed), length: Number(length)}
+    }
+    return this._sendMemory('rpushCapped', {key, cap, items})
   }
 
   /**
@@ -863,6 +901,16 @@ class Ipc extends EventEmitter {
         data.value.push(...msg.items)
         this._memoryStore.set(msg.key, data)
         return data.value.length
+      }
+      case 'rpushCapped': {
+        const data = this._memoryStore.get(msg.key)
+        const length = data && Array.isArray(data.value) ? data.value.length : 0
+        const pushed = Math.min(Math.max(msg.cap - length, 0), msg.items.length)
+        if (pushed === 0) return {pushed, length}
+        const entry = data && Array.isArray(data.value) ? data : {value: [], expireAt: Infinity}
+        for (let i = 0; i < pushed; i++) entry.value.push(msg.items[i])
+        this._memoryStore.set(msg.key, entry)
+        return {pushed, length: entry.value.length}
       }
       case 'lrange': {
         const data = this._memoryStore.get(msg.key)

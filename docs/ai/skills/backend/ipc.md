@@ -80,6 +80,10 @@ const items = await Odac.Ipc.lrange('events', 0, -1)
 // Bound a list that only grows: keep the newest 1000
 await Odac.Ipc.ltrim('events', -1000, -1)
 
+// Bounded queue: llen-then-rpush races (every worker reads the same length). rpushCapped checks
+// and appends atomically, only the leading items that fit; route batch.slice(pushed) elsewhere.
+const {pushed, length} = await Odac.Ipc.rpushCapped('jobs', 10000, ...batch) // cap: integer >= 1
+
 // Reliable consumer (at-least-once). lclaim returns the head WITHOUT removing it; lsettle removes
 // the claimed items, appends the outcome and releases the claim in ONE atomic step. A crashed
 // consumer's claim is taken over by the next lclaim (same items); its late lsettle → false.

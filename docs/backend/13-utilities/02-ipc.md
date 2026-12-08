@@ -177,6 +177,17 @@ await Odac.Ipc.rpush('jobs', {type: 'sms'}, {type: 'push'})  // → 3
 const pending = await Odac.Ipc.lrange('jobs', 0, -1)
 ```
 
+#### Bounded lists
+
+Checking `llen` and then calling `rpush` lets several workers read the same length and together push far past a limit. `rpushCapped` reads the length and appends in one atomic step, and appends only the leading items that fit:
+
+```javascript
+const {pushed, length} = await Odac.Ipc.rpushCapped('jobs', 10000, ...batch)
+if (pushed < batch.length) await handleElsewhere(batch.slice(pushed)) // the list was full
+```
+
+`cap` must be an integer of at least 1, or it throws a `TypeError`. Items that `rpush` adds are not counted against a cap they never checked, so keep every producer of a bounded list on `rpushCapped`.
+
 #### Processing a list without losing items
 
 A consumer that removes items before handling them holds the only copy: if it crashes, or a call that puts some back fails, they are gone. `lclaim` / `lsettle` keep the items in the list until the outcome is stored:
@@ -258,6 +269,7 @@ try {
 | `hset(key, fields)` | Merge fields into a hash map |
 | `hgetall(key)` | Retrieve all fields of a hash map |
 | `rpush(key, ...items)` | Append items to a list |
+| `rpushCapped(key, cap, ...items)` | Atomically append the leading items that fit under `cap`; resolves to `{pushed, length}` |
 | `lrange(key, start, stop)` | Read a range of list items |
 | `lclaim(key, claimKey, owner)` | Claim the head of a list for processing without removing it; takes over an earlier claim |
 | `lsettle(key, claimKey, owner, pushes?)` | Atomically remove the claimed items, append `pushes` (`{listKey: items}`) and release the claim; `false` if the claim was taken over |
