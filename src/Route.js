@@ -13,6 +13,7 @@ const Image = require('./View/Image.js')
 const Lazy = require('./View/Lazy.js')
 const MiddlewareChain = require('./Route/Middleware.js')
 const RateLimit = require('./Route/RateLimit.js')
+const {isBeingWritten} = require('./Route/SourceFile.js')
 const {WebSocketServer} = require('./WebSocket.js')
 
 let routes2 = {}
@@ -56,8 +57,9 @@ class Route {
   #queuedCycle = null
   #devReload = null
   #reloadTimer = null
-  // mtime of a file that failed to load before any version of it loaded, so the same broken
-  // save is not retried (and logged) every cycle.
+  // Last failure of a class or middleware file, as {mtime, message}. The file is retried every
+  // cycle, since the cause may be a module it requires rather than the file itself; this
+  // record only keeps the same failure from being logged again.
   #failedLoads = new Map()
   #wsServer = new WebSocketServer()
   #configCache = {}
@@ -517,11 +519,13 @@ class Route {
       try {
         stat = await fsPromises.stat(path)
       } catch {
+        this.#failedLoads.delete(path)
         continue
       }
       const mtime = stat.mtimeMs
+      if (isBeingWritten(stat)) continue
       const loaded = this.middlewares[name]
-      if ((loaded?.mtime ?? this.#failedLoads.get(path)) >= mtime) continue
+      if (!this.#needsLoad(path, loaded, mtime)) continue
 
       try {
         delete require.cache[require.resolve(path)]
@@ -529,11 +533,8 @@ class Route {
         this.#failedLoads.delete(path)
       } catch (err) {
         // A file saved mid-edit must not stop hot reload; the previous handler stays until
-        // the file loads again (mtime is recorded so the same broken save is not retried).
-        if (loaded) loaded.mtime = mtime
-        else this.#failedLoads.set(path, mtime)
-        console.error(`\x1b[31m[Odac]\x1b[0m Failed to load middleware: \x1b[33m${path}\x1b[0m`)
-        console.error(`\x1b[31m[Odac]\x1b[0m ${err.message}`)
+        // the file loads again.
+        this.#reportLoadFailure('middleware', path, mtime, err)
       }
     }
   }
@@ -626,10 +627,12 @@ class Route {
       try {
         stat = await fsPromises.stat(filePath)
       } catch {
+        this.#failedLoads.delete(filePath)
         continue
       }
+      if (isBeingWritten(stat)) continue
       const loaded = Odac.Route.class[name]
-      if ((loaded?.mtime ?? this.#failedLoads.get(filePath)) >= stat.mtimeMs) continue
+      if (!this.#needsLoad(filePath, loaded, stat.mtimeMs)) continue
 
       // Inside the try: an editor that saves by replacing the file can remove it between
       // stat() and require.resolve().
@@ -638,29 +641,62 @@ class Route {
         Odac.Route.class[name] = {path: filePath, mtime: stat.mtimeMs, module: require(filePath)}
         this.#failedLoads.delete(filePath)
       } catch (err) {
-        if (loaded) loaded.mtime = stat.mtimeMs
-        else this.#failedLoads.set(filePath, stat.mtimeMs)
-        console.error(`\x1b[31m[Odac]\x1b[0m Failed to load class: \x1b[33m${filePath}\x1b[0m`)
-        console.error(`\x1b[31m[Odac]\x1b[0m ${err.message}`)
+        this.#reportLoadFailure('class', filePath, stat.mtimeMs, err)
       }
     }
   }
 
   /**
+   * Whether a class or middleware file has to be required this cycle.
+   * Why: a file whose last load failed is retried even when its own mtime is unchanged,
+   * because the failure may come from a module it requires that has since been added or fixed.
+   */
+  #needsLoad(path, loaded, mtime) {
+    return this.#failedLoads.has(path) || !(loaded?.mtime >= mtime)
+  }
+
+  /**
+   * Records a failed class or middleware load and logs it unless it repeats the last failure.
+   * Why: failed files are retried every cycle (every 5 s in debug), so logging each retry would
+   * bury the one error that matters; a new save or a different error is logged again.
+   */
+  #reportLoadFailure(kind, path, mtime, err) {
+    const last = this.#failedLoads.get(path)
+    this.#failedLoads.set(path, {mtime, message: err.message})
+    if (last?.mtime === mtime && last.message === err.message) return
+    console.error(`\x1b[31m[Odac]\x1b[0m Failed to load ${kind}: \x1b[33m${path}\x1b[0m`)
+    console.error(`\x1b[31m[Odac]\x1b[0m ${err.message}`)
+  }
+
+  /**
    * Loads one route file when it is new or changed, then drops the routes it no longer
-   * defines. If the file throws, its previous routes are kept so a half-saved edit does not
-   * take the site down; the next save reloads it.
+   * defines. If the file throws, its previous routes and cron jobs are kept so a half-saved
+   * edit does not take the site down; the next save reloads it.
+   *
+   * Why the extra checks: a cycle can run while an editor is saving. A file that an atomic save
+   * has just replaced may be missing for a moment, and one being written may be empty or
+   * partial. Neither may end the cycle or drop routes: a missing or still empty file is left for
+   * the next cycle, and routes are dropped only when the file did not change while it loaded.
    */
   async #loadRouteFile(file) {
     const filePath = `${__dir}/route/${file}`
     const name = file.replace('.js', '')
-    const stat = await fsPromises.stat(filePath)
+    let stat
+    let resolved
+    try {
+      stat = await fsPromises.stat(filePath)
+      resolved = require.resolve(filePath)
+    } catch (err) {
+      if (err.code !== 'ENOENT' && err.code !== 'MODULE_NOT_FOUND') console.error(err)
+      return
+    }
     const mtime = stat.mtimeMs
     if (routes2[name] && routes2[name] >= mtime) return
+    if (isBeingWritten(stat)) return
 
     Odac.Route.buff = name
-    delete require.cache[require.resolve(filePath)]
-    Cron.clear(name)
+    delete require.cache[resolved]
+    const previousJobs = Cron.clear(name)
     routes2[name] = mtime
     const previousWs = this.#wsServer.unrouteSite(name)
 
@@ -670,6 +706,8 @@ class Route {
       if (typeof routeModule === 'function') routeModule(Odac)
     } catch (err) {
       this.#wsServer.restoreRoutes(previousWs)
+      Cron.clear(name)
+      Cron.restore(previousJobs)
       console.error(`\x1b[31m[Odac]\x1b[0m Failed to load route file: \x1b[33m${filePath}\x1b[0m`)
       console.error(err)
       await Promise.allSettled(this._pendingRouteLoads)
@@ -682,6 +720,11 @@ class Route {
     await Promise.all(this._pendingRouteLoads)
     this._pendingRouteLoads = []
     delete Odac.Route.buff
+
+    // Saved again while it loaded: what ran may have been a partial write, so the routes it did
+    // not register stay until the next cycle loads the finished file (its mtime is newer).
+    const after = await fsPromises.stat(filePath).catch(() => null)
+    if (!after || after.mtimeMs !== mtime || after.size !== stat.size) return
 
     // Drop routes of every type (page, post, put, error, ...) the file no longer defines.
     const site = this.routes[name]
@@ -714,7 +757,7 @@ class Route {
         if (routeObj?.type !== 'controller' || !routeObj.path) continue
         try {
           const cStat = await fsPromises.stat(routeObj.path)
-          if (routeObj.mtime >= cStat.mtimeMs) continue
+          if (routeObj.mtime >= cStat.mtimeMs || isBeingWritten(cStat)) continue
           delete require.cache[require.resolve(routeObj.path)]
           routeObj.cache = require(routeObj.path)
           routeObj.mtime = cStat.mtimeMs
@@ -748,6 +791,16 @@ class Route {
     this.#reloadTimer = null
     this.#devReload?.stop()
     this.#devReload = null
+  }
+
+  /**
+   * Number of the last dev reload update, or null outside debug mode.
+   * Why: pages are stamped with it (`data-odac-dev`) so the updates they miss while loading
+   * are replayed when their change stream connects.
+   * @returns {number|null}
+   */
+  get devVersion() {
+    return this.#devReload?.version ?? null
   }
 
   #registerInternalRoutes() {

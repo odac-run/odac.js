@@ -58,7 +58,7 @@ Odac.Route.auth.post('/api/export', 'api.export', {
 |--------|---------|-------------|
 | `max` | required | Requests allowed per window |
 | `window` | `60000` | Window length in milliseconds |
-| `key` | client IP | `(Odac) => string`. Return `null`, `undefined` or `''` to exempt a request |
+| `key` | client IP (IPv6: its `/64`, see [IPv6 clients](../06-request-and-response/01-the-request-object-what-is-the-user-asking-for.md#ipv6-clients-and-ip-based-limits)) | `(Odac) => string`. Return `null`, `undefined` or `''` to exempt a request |
 
 - Each route and verb has its own budget. To give several routes one budget, use the [rate-limit middleware](08-middleware.md#rate-limiting).
 - Counters live in `Odac.Ipc`, so the limit covers all workers, and all hosts when IPC uses Redis.

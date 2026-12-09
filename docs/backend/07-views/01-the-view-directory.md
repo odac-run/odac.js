@@ -84,6 +84,7 @@ When navigating between pages via AJAX, ODAC uses a **server-driven part diffing
 - **Skeleton change triggers full reload** — If the next page uses a different skeleton, a full page navigation is performed automatically.
   The server renders no part for that request: it answers `{skeletonChanged: true}` (never stored by the proxy cache) and the browser loads the full document.
 - **`X-Odac-Page` marks a navigation** - An AJAX navigation response carries the `X-Odac-Page` header only when the browser applies it in place. The skeleton-change answer leaves it out, so tools that count navigations (such as the ODAC agent's analytics) count the full load that follows, not both.
+- **Cached navigations stay per state** - A navigation response depends on the skeleton, the parts the browser asks for and the parts it already holds, so it is sent with `Vary: X-Odac, X-Odac-Lang, X-Odac-Skeleton, X-Odac-Load, X-Odac-Parts`. A browser or CDN that keeps it under an `Odac.cache()` TTL serves it again only to a request in the same state.
 
 This means a shared sidebar, header, or footer that does not change between pages will never flicker or reload during AJAX navigation.
 

@@ -106,6 +106,22 @@ describe('ClickHouseAdapter.stream()', () => {
     expect(mockQuery.mock.calls[0][0].abort_signal).toBe(controller.signal)
   })
 
+  it('accepts null for options, as bindParams accepts null for params', async () => {
+    mockQuery.mockResolvedValue(fakeResultSet([[{id: 1}]]))
+    const a = new ClickHouseAdapter({}, 'k')
+    const rows = []
+    for await (const row of a.stream('SELECT 1', null, null)) rows.push(row)
+    expect(rows).toEqual([{id: 1}])
+  })
+
+  it('streams a read that starts with a comment', async () => {
+    mockQuery.mockResolvedValue(fakeResultSet([[{id: 1}]]))
+    const a = new ClickHouseAdapter({}, 'k')
+    const rows = []
+    for await (const row of a.stream('-- export\n/* all */ SELECT id FROM t')) rows.push(row)
+    expect(rows).toEqual([{id: 1}])
+  })
+
   it('rejects statements that return no rows', async () => {
     const a = new ClickHouseAdapter({}, 'k')
     await expect(a.stream('DROP TABLE t').next()).rejects.toThrow(TypeError)

@@ -150,6 +150,42 @@ describe('Request.rawBody()', () => {
     expect(await closed.request.rawBody()).toBeNull()
   })
 
+  it('keeps the received bytes when a caller writes into a returned Buffer', async () => {
+    const {req, request} = build({headers: {'content-type': 'application/json'}})
+    req.end('{"a":1}')
+    const first = await request.rawBody()
+    first.fill(0)
+
+    expect((await request.rawBody()).toString('utf8')).toBe('{"a":1}')
+    expect(await request.rawBody('utf8')).toBe('{"a":1}')
+  })
+
+  it('settles pending and later reads with null when the client leaves before the body ends', async () => {
+    const {req, res, request} = build({headers: {'content-type': 'application/json'}})
+    req.write('{"partial":')
+    const before = request.rawBody()
+    res.emit('close')
+    const after = request.rawBody('utf8')
+
+    await expect(before).resolves.toBeNull()
+    await expect(after).resolves.toBeNull()
+  })
+
+  it.each(['Multipart/Form-Data; boundary=----odac', 'MULTIPART/FORM-DATA;boundary=x', ' multipart/form-data ; boundary=x'])(
+    'returns null for the multipart media type written as %p',
+    async contentType => {
+      const {req, request} = build({headers: {'content-type': contentType}})
+      req.end('------odac\r\nfile bytes')
+      await expect(request.rawBody()).resolves.toBeNull()
+    }
+  )
+
+  it('buffers a media type that only starts with multipart/form-data', async () => {
+    const {req, request} = build({headers: {'content-type': 'multipart/form-datax'}})
+    req.end('plain bytes')
+    expect(await request.rawBody('utf8')).toBe('plain bytes')
+  })
+
   it.each(['not-an-encoding', '', null, 123])('rejects with TypeError for invalid encoding %p', async badEncoding => {
     const {req, request} = build({headers: {'content-type': 'application/json'}})
     req.end('{}')

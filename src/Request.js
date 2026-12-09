@@ -59,6 +59,7 @@ class OdacRequest {
   #isMultipart = false
   #multipartPending = false
   #rawBody = null
+  #rawWaiters = []
   #activeWrites = new Set()
   #cleanedUp = false
   #event = {data: [], end: []}
@@ -242,7 +243,9 @@ class OdacRequest {
     if (queryStart !== -1) parseUrlEncoded(this.url.slice(queryStart + 1), this.data.get)
 
     const contentType = this.req.headers['content-type'] || ''
-    if (contentType.startsWith('multipart/form-data')) {
+    // Media types are case-insensitive (RFC 9110), and only the exact type means a form
+    // upload: a type that merely starts with it is buffered like any other body.
+    if (contentType.split(';', 1)[0].trim().toLowerCase() === 'multipart/form-data') {
       // Parsed on first request()/file() call, so a multipart body sent to a URL with no
       // route, or to a handler that never reads it, is never written to disk.
       this.#isMultipart = true
@@ -317,6 +320,20 @@ class OdacRequest {
     const waiters = this.#event.end
     this.#event.end = []
     for (const event of waiters) event.callback()
+    this.#settleRawWaiters()
+  }
+
+  /**
+   * Resolves every pending rawBody() read with the body as it stands now.
+   *
+   * Why: rawBody() waits for the body to end, but a client that leaves mid-body never
+   * sends 'end'. The read must still settle (with null once the request is cleaned up)
+   * so application code awaiting it, and its finally blocks, can run.
+   */
+  #settleRawWaiters() {
+    const waiters = this.#rawWaiters
+    this.#rawWaiters = []
+    for (const resolve of waiters) resolve()
   }
 
   #startBody() {
@@ -536,6 +553,7 @@ class OdacRequest {
     if (this.#cleanedUp) return
     this.#cleanedUp = true
     this.#rawBody = null
+    this.#settleRawWaiters()
 
     for (const active of this.#activeWrites) {
       active.writeStream.destroy()
@@ -626,8 +644,11 @@ class OdacRequest {
    * re-serializing parsed objects changes key order and whitespace, breaking
    * signatures. Returns a Buffer by default to avoid UTF-8 decoding overhead
    * and byte corruption, or a decoded string when `encoding` is specified.
+   * Each call returns its own copy of the bytes, so changing one result never
+   * changes what later calls return.
    * Returns null for multipart uploads (streamed to disk, never buffered in RAM),
-   * oversized bodies rejected with 413, or after the response has ended.
+   * oversized bodies rejected with 413, after the response has ended, or when the
+   * client disconnects before the body is complete.
    *
    * @param {BufferEncoding} [encoding] Optional Buffer encoding (e.g. 'utf8', 'base64', 'hex').
    * @returns {Promise<Buffer|string|null>}
@@ -640,11 +661,13 @@ class OdacRequest {
     if (this.#isMultipart) return null
     const resolveRaw = () => {
       if (this.#rawBody === null) return null
-      return encoding === undefined ? this.#rawBody : this.#rawBody.toString(encoding)
+      // A copy, so a caller that writes into its Buffer cannot change what the next reader
+      // (a signature check after a middleware, say) is given.
+      return encoding === undefined ? Buffer.from(this.#rawBody) : this.#rawBody.toString(encoding)
     }
-    if (this.#complete) return resolveRaw()
+    if (this.#complete || this.#cleanedUp) return resolveRaw()
     return new Promise(resolve => {
-      this.#event.end.push({callback: () => resolve(resolveRaw())})
+      this.#rawWaiters.push(() => resolve(resolveRaw()))
     })
   }
 

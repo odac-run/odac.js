@@ -87,6 +87,20 @@ Entries can be IP addresses, CIDR ranges or the names `loopback` and `private`; 
 - **Under ODAC:** a published port or a neighbour container on the same network reaches the app's TCP port directly, but it cannot sign, so it cannot pick its IP or fake HTTPS. The key reaches a container when it starts: an app that was running before the server was updated falls back to trusting private addresses until its next restart.
 - **ODAC tunnels** are signed like the proxy: the ODAC server forwarding the tunnel signs the visitor's address and TLS state as ODAC Cloud reported them, so `ip` and `ssl` describe the visitor.
 
+#### IPv6 clients and IP-based limits
+
+An IPv6 subscriber is given a whole network (at least a `/64`, often a `/56` or `/48`) and can send each request from a different address in it. The built-in IP-based limits (login throttling, `rateLimit` without a `key`, `validator.brute()` and the magic-link limit) therefore count an IPv6 client per network, not per address. IPv4 addresses are counted one by one. `Odac.Request.ip` itself is always the full address.
+
+```json
+{
+  "request": {
+    "ipv6Prefix": 64
+  }
+}
+```
+
+The default `/64` is one subscriber: a home connection or a phone. A shorter prefix such as `56` or `48` also catches clients that hold larger blocks (some hosting providers hand out a `/48`), but behind ISPs that give each customer a `/64` it makes neighbouring customers share one limit.
+
 ### Raw Request Body (Webhooks & HMAC)
 
 Use `Odac.rawBody()` (or `Odac.Request.rawBody()`) to access the exact, unmodified bytes received on the wire. This is required for cryptographic signature verification (such as Stripe, GitHub, or Slack HMAC webhooks) where re-serializing parsed JSON would alter whitespace or key order, as well as for non-JSON payloads like XML or raw binary data.
@@ -95,15 +109,16 @@ Use `Odac.rawBody()` (or `Odac.Request.rawBody()`) to access the exact, unmodifi
 const crypto = require('crypto')
 
 module.exports = async function (Odac) {
-  const raw = await Odac.rawBody() // Buffer by default
-  const signature = Odac.Request.header('x-hub-signature-256') || ''
-  const expected = 'sha256=' + crypto.createHmac('sha256', Odac.env('WEBHOOK_SECRET')).update(raw).digest('hex')
+  const raw = await Odac.rawBody() // Buffer by default, null for multipart uploads
+  if (!Buffer.isBuffer(raw)) return Odac.abort(415)
 
-  const valid =
-    signature.length === expected.length &&
-    crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))
+  // Expect exactly "sha256=" + 64 hex digits, then compare the 32 decoded bytes.
+  const match = /^sha256=([0-9a-f]{64})$/i.exec(Odac.Request.header('x-hub-signature-256') || '')
+  if (!match) return Odac.abort(401)
+  const received = Buffer.from(match[1], 'hex')
+  const expected = crypto.createHmac('sha256', Odac.env('WEBHOOK_SECRET')).update(raw).digest()
 
-  if (!valid) return Odac.abort(401)
+  if (!crypto.timingSafeEqual(received, expected)) return Odac.abort(401)
 
   // Parsed JSON fields are still available via Odac.request()
   const payload = await Odac.request()
@@ -113,9 +128,9 @@ module.exports = async function (Odac) {
 
 Pass a Node.js `BufferEncoding` (e.g. `await Odac.rawBody('utf8')`) to receive a decoded string instead of a `Buffer`.
 
-*   Returns a `Buffer` by default, or a `string` when `encoding` is specified.
+*   Returns a `Buffer` by default, or a `string` when `encoding` is specified. Each call returns its own copy, so a middleware that changes the `Buffer` it received does not change what the controller reads; read it once and reuse the result for large bodies.
 *   Returns an empty `Buffer` (or `''` with an encoding) when the request has no body.
-*   Returns `null` for `multipart/form-data` uploads (streamed to disk, never buffered in memory), oversized bodies rejected with `413`, or after the response ends.
+*   Returns `null` for `multipart/form-data` uploads (streamed to disk, never buffered in memory), oversized bodies rejected with `413`, after the response ends, or when the client disconnects before sending the whole body. Check the result before using it, as the example does: passing `null` to `update()` throws.
 *   Throws `TypeError` if an invalid `encoding` is passed.
 
 ### Request Headers

@@ -225,10 +225,26 @@ class Cron {
   /**
    * Removes all cron jobs registered from a given route file.
    * Called before hot-reloading a route file to prevent duplicate cron registrations.
+   * @param {string} route Route file name.
+   * @returns {object[]} The removed jobs, so a reload that fails can put them back.
    */
   clear(route) {
-    if (!route) return
-    this.#jobs = this.#jobs.filter(job => job.route !== route)
+    if (!route) return []
+    const removed = []
+    const kept = []
+    for (const job of this.#jobs) (job.route === route ? removed : kept).push(job)
+    this.#jobs = kept
+    return removed
+  }
+
+  /**
+   * Puts back jobs that clear() removed.
+   * Why: a route file that throws on reload keeps its previous routes; its cron jobs must stay
+   * with them instead of silently stopping until the next successful save.
+   * @param {object[]} jobs Jobs returned by clear().
+   */
+  restore(jobs) {
+    for (const job of jobs) this.#jobs.push(job)
   }
 
   job(controller) {

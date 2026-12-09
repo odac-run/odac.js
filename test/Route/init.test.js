@@ -154,7 +154,47 @@ describe('Route.init() hot reload', () => {
     ])
   })
 
-  it('does not retry a class that failed on its first load until it is saved again', async () => {
+  it('loads a class and a middleware once the dependency they failed on is added', async () => {
+    const {results, errors} = await run(`[
+      {files: [['class/Shop.js', "module.exports = require('../lib/price')"], ['middleware/mw.js', "module.exports = require('../lib/guard')"], ['route/www.js', 'module.exports = () => {}']],
+       check: (r, Odac) => [!!Odac.Route.class.Shop, !!r.middlewares.mw]},
+      {files: [],
+       check: (r, Odac) => [!!Odac.Route.class.Shop, !!r.middlewares.mw]},
+      {files: [['lib/price.js', 'module.exports = {v: 1}'], ['lib/guard.js', 'module.exports = () => true']],
+       check: (r, Odac) => [Odac.Route.class.Shop?.module.v, typeof r.middlewares.mw?.handler]}
+    ]`)
+    expect(results).toEqual([
+      [false, false],
+      [false, false],
+      [1, 'function']
+    ])
+    expect(errors.filter(e => e.includes('Failed to load class'))).toHaveLength(1)
+    expect(errors.filter(e => e.includes('Failed to load middleware'))).toHaveLength(1)
+  })
+
+  it('replaces the previous class once the dependency an edit needs is added', async () => {
+    const {results} = await run(`[
+      {files: [['class/Shop.js', 'module.exports = {v: 1}'], ['route/www.js', 'module.exports = () => {}']],
+       check: (r, Odac) => Odac.Route.class.Shop.module.v},
+      {files: [['class/Shop.js', "module.exports = require('../lib/price')"]],
+       check: (r, Odac) => Odac.Route.class.Shop.module.v},
+      {files: [['lib/price.js', 'module.exports = {v: 2}']],
+       check: (r, Odac) => Odac.Route.class.Shop.module.v}
+    ]`)
+    expect(results).toEqual([1, 1, 2])
+  })
+
+  it('logs a class failure again only when the error changes', async () => {
+    const {errors} = await run(`[
+      {files: [['class/Shop.js', 'module.exports = ('], ['route/www.js', 'module.exports = () => {}']], check: () => 0},
+      {files: [], check: () => 0},
+      {files: [['class/Shop.js', "module.exports = require('../lib/missing')"]], check: () => 0},
+      {files: [], check: () => 0}
+    ]`)
+    expect(errors.filter(e => e.includes('Failed to load class'))).toHaveLength(2)
+  })
+
+  it('logs a class that keeps failing only once', async () => {
     const {results, errors} = await run(`[
       {files: [['class/Shop.js', 'module.exports = ('], ['route/www.js', 'module.exports = () => {}']],
        check: (r, Odac) => !!Odac.Route.class.Shop},
@@ -223,6 +263,115 @@ global.Odac = {Route: route, Config: {debug: ${debug}}}
 `
     )
     expect(registered).toBe(expected)
+  })
+
+  it('keeps the routes of a route file caught empty mid-save, and loads the finished file', async () => {
+    const {results} = await run(`[
+      {files: [['route/www.js', "module.exports = Odac => Odac.Route.get('/a', () => 1)", -60]],
+       check: r => [!!r.routes.www.get['/a'], !!r.routes.www.get['/b']]},
+      {files: [['route/www.js', '', 0]],
+       check: r => [!!r.routes.www.get['/a'], !!r.routes.www.get['/b']]},
+      {files: [['route/www.js', "module.exports = Odac => Odac.Route.get('/b', () => 1)", 1]],
+       check: r => [!!r.routes.www.get['/a'], !!r.routes.www.get['/b']]}
+    ]`)
+    expect(results).toEqual([
+      [true, false],
+      [true, false],
+      [false, true]
+    ])
+  })
+
+  it('loads a route file that has been left empty', async () => {
+    const {results} = await run(`[
+      {files: [['route/www.js', "module.exports = Odac => Odac.Route.get('/a', () => 1)", -60]],
+       check: r => !!r.routes.www.get['/a']},
+      {files: [['route/www.js', '', -5]],
+       check: r => !!r.routes.www.get['/a']}
+    ]`)
+    expect(results).toEqual([true, false])
+  })
+
+  it('keeps routes a load did not register when the file changed while it loaded', async () => {
+    // The second version rewrites its own mtime while it runs, as a save landing mid-load would.
+    const {results} = await run(`[
+      {files: [['route/www.js', "module.exports = Odac => Odac.Route.get('/a', () => 1)", -60]],
+       check: r => [!!r.routes.www.get['/a'], !!r.routes.www.get['/b']]},
+      {files: [['route/www.js', "const t = new Date(Date.now() + 20000); require('fs').utimesSync(__filename, t, t); module.exports = Odac => Odac.Route.get('/b', () => 1)", -30]],
+       check: r => [!!r.routes.www.get['/a'], !!r.routes.www.get['/b']]},
+      {files: [['route/www.js', "module.exports = Odac => Odac.Route.get('/b', () => 1)", 60]],
+       check: r => [!!r.routes.www.get['/a'], !!r.routes.www.get['/b']]}
+    ]`)
+    expect(results).toEqual([
+      [true, false],
+      [true, true],
+      [false, true]
+    ])
+  })
+
+  it('finishes the cycle when an atomic save removes a route file mid-cycle', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'odac-route-'))
+    fs.mkdirSync(path.join(dir, 'route'))
+    fs.writeFileSync(path.join(dir, 'route/a.js'), "module.exports = Odac => Odac.Route.get('/a', () => 1)")
+    fs.writeFileSync(path.join(dir, 'route/b.js'), "module.exports = Odac => Odac.Route.get('/b/{id}', () => 1)")
+    const script = `
+const fsPromises = require('fs').promises
+const stat = fsPromises.stat
+let gone = true
+fsPromises.stat = (p, ...rest) => {
+  if (gone && String(p).endsWith('/route/a.js')) {
+    gone = false
+    return Promise.reject(Object.assign(new Error('ENOENT'), {code: 'ENOENT'}))
+  }
+  return stat(p, ...rest)
+}
+const Route = require(${JSON.stringify(ROUTE)})
+global.__dir = process.argv[2]
+const route = new Route()
+global.Odac = {Route: route, Config: {debug: false}}
+const errors = []
+console.error = (...args) => errors.push(args.map(String).join(' '))
+;(async () => {
+  await route.init()
+  const first = [!!route.routes.a?.get?.['/a'], !!route.routes.b?.get?.['/b/{id}'], route.loading]
+  await route.init()
+  const second = !!route.routes.a?.get?.['/a']
+  route.stopCron()
+  process.stdout.write(JSON.stringify({first, second, errors}))
+})()
+`
+    const {first, second, errors} = await runScript(dir, script)
+    expect(first).toEqual([false, true, false])
+    expect(second).toBe(true)
+    expect(errors).toEqual([])
+  })
+
+  it('keeps the cron jobs of a route file that fails to reload', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'odac-route-'))
+    fs.mkdirSync(path.join(dir, 'route'))
+    const file = path.join(dir, 'route/www.js')
+    fs.writeFileSync(file, 'module.exports = Odac => Odac.Route.cron(() => {})')
+    const old = new Date(Date.now() - 60000)
+    fs.utimesSync(file, old, old)
+    // The broken save registers two jobs before it throws: neither may survive, and the one
+    // job of the working version must come back.
+    const script = `
+const fs = require('fs')
+const Cron = require(${JSON.stringify(path.resolve(__dirname, '../../src/Route/Cron.js'))})
+const Route = require(${JSON.stringify(ROUTE)})
+global.__dir = process.argv[2]
+const route = new Route()
+global.Odac = {Route: route, Config: {debug: false}}
+console.error = () => {}
+;(async () => {
+  await route.init()
+  fs.writeFileSync(${JSON.stringify(file)}, "module.exports = Odac => { Odac.Route.cron(() => {}); Odac.Route.cron(() => {}); throw new Error('half saved') }")
+  await route.init()
+  const jobs = Cron.clear('www').length
+  route.stopCron()
+  process.stdout.write(JSON.stringify(jobs))
+})()
+`
+    expect(await runScript(dir, script)).toBe(1)
   })
 
   it('keeps the previous routes when a route file throws', async () => {

@@ -44,12 +44,18 @@ await Odac.Ipc.decrBy('page:views', 2)    // → 4
 // Fixed window: ttl (seconds) is set when the counter is created, never extended.
 // Atomic with the increment on Redis, so a window can never become permanent.
 await Odac.Ipc.incrBy(`signup:${Odac.Request.ip}`, 1, 3600)
-// A windowed counter never goes below zero: a negative delta on a missing/expired key returns 0
-// without creating it, and a count that reaches 0 is removed. Giving back a hit late is safe.
-await Odac.Ipc.incrBy(`signup:${Odac.Request.ip}`, -1, 3600)
+// The count is signed: a negative delta on a missing/expired key creates it below zero.
 
 // Read current value
 const views = await Odac.Ipc.get('page:views')  // → 4
+
+// Fixed-window limit whose hits can be given back (counted before the work, returned if it
+// does not count). A full window is refused WITHOUT being changed. giveBack() applies only while
+// `window` is still the key's current window: a late return never cancels a hit of the next one.
+const hit = await Odac.Ipc.take(`export:${Odac.Request.ip}`, 10, 3600) // → {taken, count, window}
+if (!hit.taken) return Odac.Request.abort(429)
+await Odac.Ipc.giveBack(`export:${Odac.Request.ip}`, hit.window)      // → true | false
+// Redis: atomic scripts; the window id lives in `<key>:w` with the same expiry.
 ```
 
 ### 3. Hash Maps
@@ -73,6 +79,18 @@ const items = await Odac.Ipc.lrange('events', 0, -1)
 
 // Bound a list that only grows: keep the newest 1000
 await Odac.Ipc.ltrim('events', -1000, -1)
+
+// Bounded queue: llen-then-rpush races (every worker reads the same length). rpushCapped checks
+// and appends atomically, only the leading items that fit; route batch.slice(pushed) elsewhere.
+const {pushed, length} = await Odac.Ipc.rpushCapped('jobs', 10000, ...batch) // cap: integer >= 1
+
+// Reliable consumer (at-least-once). lclaim returns the head WITHOUT removing it; lsettle removes
+// the claimed items, appends the outcome and releases the claim in ONE atomic step. A crashed
+// consumer's claim is taken over by the next lclaim (same items); its late lsettle → false.
+// Serialise consumers of one list with a lock. Never drain with lrangeAndDel and push back after.
+const owner = crypto.randomUUID()
+const jobs = await Odac.Ipc.lclaim('jobs', 'jobs:claim', owner)
+await Odac.Ipc.lsettle('jobs', 'jobs:claim', owner, {jobs: retry, 'jobs:failed': failed}) // → true | false
 ```
 
 ### 5. Sets
@@ -130,3 +148,4 @@ In `odac.json` or a config provider:
 - **Locks**: Always release locks in a `finally` block to prevent deadlocks.
 - **Sets for indexes**: Use `sadd/smembers/srem` to track active keys — avoids expensive SCAN operations.
 - **Atomic counters over get+set**: Use `incrBy`/`decrBy` instead of `get` → compute → `set` to prevent race conditions.
+- **Returnable limits**: Use `take`/`giveBack`, not `incrBy(key, ±1, ttl)`, when a reserved hit may be returned; `incrBy` cannot tell a late return from a hit of the next window.

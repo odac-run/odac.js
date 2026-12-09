@@ -1,6 +1,7 @@
 const nodeCrypto = require('crypto')
 const Hook = require('./Hook.js')
 const Lang = require('./Lang.js')
+const {ipScope} = require('./Request/IpScope.js')
 const ROTATED_TOKEN_EPOCH_THRESHOLD_MS = 31536000000
 // Window after rotation during which the old token can still recover a lost
 // rotation response (one-shot). Shorter = smaller replay surface; too short
@@ -379,7 +380,8 @@ class Auth {
       .map(key => `${key}=${where[key]}`)
       .join('&')
     const account = nodeCrypto.createHash('sha256').update(identity).digest('hex')
-    const ip = this.#request.ip || 'unknown'
+    // IPv6 clients are counted per network prefix: one subscriber owns a whole /64 or more.
+    const ip = ipScope(this.#request.ip, Odac.Config.request?.ipv6Prefix) || 'unknown'
     const config = Odac.Config.auth || {}
     return {
       account: `auth:login:account:${account}:${ip}`,
@@ -397,25 +399,26 @@ class Auth {
 
   // An attempt is counted before its password is checked. Reading the counters first and
   // counting the failure after the check let concurrent requests all pass the limit while
-  // their scrypt checks were still running. Each flag is true when that counter is within its limit.
+  // their scrypt checks were still running. A full counter is left as it is, so refused attempts
+  // never add to it; each result names the window its hit went to.
   async #reserveLoginAttempt(throttle) {
     const [account, ip] = await Promise.all([
-      Odac.Ipc.incrBy(throttle.account, 1, throttle.window),
-      Odac.Ipc.incrBy(throttle.ip, 1, throttle.window)
+      Odac.Ipc.take(throttle.account, throttle.maxAccount, throttle.window),
+      Odac.Ipc.take(throttle.ip, throttle.maxIp, throttle.window)
     ])
-    return {account: account <= throttle.maxAccount, ip: ip <= throttle.maxIp}
+    return {account, ip}
   }
 
   // Returns a reserved attempt that did not end as a wrong password (refused for the limit,
-  // a lookup that threw, or a success), so only failures fill the window. A refused attempt
-  // gives back only the counters still within their limit: a counter over it is full until its
-  // window ends anyway, and a give-back that lands after the window ended would cancel an attempt
-  // counted in the next one. Ipc never lets a late give-back open a window below zero.
-  async #releaseLoginAttempt(throttle, {success = false, account = true, ip = true} = {}) {
+  // a lookup that threw, or a success), so only failures fill the window. Each hit goes back
+  // only to the window it was taken from: one returned after its window ended must not cancel
+  // an attempt counted in the next. A success clears the account counter outright, since that
+  // client and account just proved the password.
+  async #releaseLoginAttempt(throttle, reserved, {success = false} = {}) {
     const releases = []
     if (success) releases.push(Odac.Ipc.del(throttle.account))
-    else if (account) releases.push(Odac.Ipc.incrBy(throttle.account, -1, throttle.window))
-    if (ip) releases.push(Odac.Ipc.incrBy(throttle.ip, -1, throttle.window))
+    else if (reserved.account.taken) releases.push(Odac.Ipc.giveBack(throttle.account, reserved.account.window))
+    if (reserved.ip.taken) releases.push(Odac.Ipc.giveBack(throttle.ip, reserved.ip.window))
     await Promise.all(releases).catch(() => {})
   }
 
@@ -497,9 +500,9 @@ class Auth {
     where = await Auth.#resolveCriteria(where)
     method ??= Auth.#hasSecret(where) ? 'password' : 'direct'
     const throttle = this.#loginThrottleKeys(where)
-    const within = throttle && (await this.#reserveLoginAttempt(throttle))
-    if (within && !(within.account && within.ip)) {
-      await this.#releaseLoginAttempt(throttle, within)
+    const reserved = throttle && (await this.#reserveLoginAttempt(throttle))
+    if (reserved && !(reserved.account.taken && reserved.ip.taken)) {
+      await this.#releaseLoginAttempt(throttle, reserved)
       await this.#loginFailed(where, method, 'throttled')
       return {success: false, reason: 'throttled'}
     }
@@ -508,14 +511,14 @@ class Auth {
     try {
       user = await this.check(where)
     } catch (e) {
-      if (throttle) await this.#releaseLoginAttempt(throttle)
+      if (throttle) await this.#releaseLoginAttempt(throttle, reserved)
       throw e
     }
     if (!user) {
       await this.#loginFailed(where, method, 'invalid')
       return {success: false, reason: 'invalid'}
     }
-    if (throttle) await this.#releaseLoginAttempt(throttle, {success: true})
+    if (throttle) await this.#releaseLoginAttempt(throttle, reserved, {success: true})
 
     if (!(await this.#allowLogin(user, method))) {
       await this.#loginFailed(where, method, 'denied')
@@ -868,14 +871,9 @@ class Auth {
       // Consider returning an error here to prevent further execution.
     }
 
-    // Rate limiting: Check recent requests from this IP and email
-    // Magic link requires only email input, so rate limits should be very strict
-    const rateLimitWindow = Odac.Config.auth?.magicLinkRateLimit || 60 * 60 * 1000 // 1 hour default
-    const maxAttempts = Odac.Config.auth?.magicLinkMaxAttempts || 2 // Per email - very strict
-    const maxAttemptsPerIP = Odac.Config.auth?.magicLinkMaxAttemptsPerIP || 5 // Per IP
     const sessionCooldown = Odac.Config.auth?.magicLinkSessionCooldown || 30 * 1000 // 30 seconds default
 
-    // 1. Session Rate Limit (Fastest, no DB access)
+    // 1. Session cooldown: stops double clicks without a counter-store round trip.
     const lastRequestTime = this.#request.session('magic_last_request')
     if (lastRequestTime && Date.now() - lastRequestTime < sessionCooldown) {
       const remaining = Math.ceil((sessionCooldown - (Date.now() - lastRequestTime)) / 1000)
@@ -883,56 +881,7 @@ class Auth {
     }
     this.#request.session('magic_last_request', Date.now())
 
-    try {
-      // 2. Database Rate Limits
-      // Check email-based rate limit
-      const recentEmailRequests = await Odac.DB[magicTable]
-        .where('email', email)
-        .where('created_at', '>', new Date(Date.now() - rateLimitWindow))
-
-      if (recentEmailRequests && recentEmailRequests.length >= maxAttempts) {
-        return {success: false, error: this.#__('Too many login attempts. Please wait a while before trying again.')}
-      }
-
-      // Check IP-based rate limit (prevents mass enumeration attacks)
-      const clientIP = this.#request.ip
-      const recentIPRequests = await Odac.DB[magicTable]
-        .where('ip', clientIP)
-        .where('created_at', '>', new Date(Date.now() - rateLimitWindow))
-
-      if (recentIPRequests && recentIPRequests.length >= maxAttemptsPerIP) {
-        return {success: false, error: this.#__('Too many requests from this IP. Please wait a while.')}
-      }
-    } catch (e) {
-      // An unenforceable limit must not turn into no limit: this endpoint sends email to any
-      // address without authentication.
-      console.error('Odac Auth Error: Magic link rate limit check failed:', e.message)
-      return {success: false, error: this.#__('Magic link login is temporarily unavailable.')}
-    }
-
-    // Cleanup: Remove expired tokens periodically
-    this.#cleanupExpiredMagicLinks(magicTable)
-
-    // 1. Check if user exists.
-    // We proceed regardless of whether the user exists or not.
-    // If they exist, it's a login. If not, it will accept the link and Auto-Register them (Passwordless Signup).
-    // let user = null
-    try {
-      // Check if user exists (logic preserved but unused 'user' variable issue fixed)
-      const existingUser = await Odac.DB[this.#table].where('email', email).first()
-      if (existingUser) {
-        /* user exists */
-      }
-    } catch (e) {
-      // Ignore table not found error, treat as user not found
-      if (e.code !== '42P01' && !e.message.includes('no such table')) {
-        throw e
-      }
-    }
-
-    // If user doesn't exist, we still proceed to send the link to allow for "Sign Up via Magic Link" (Passwordless Signup)
-    // The user will be created upon verification.
-
+    // Checked before the limits so a misconfigured app does not use up anyone's allowance.
     const baseUrl = this.#magicLinkBase(options)
     if (!baseUrl) {
       console.error(
@@ -941,21 +890,52 @@ class Auth {
       return {success: false, error: this.#__('Magic link login is not available.')}
     }
 
-    // 2. Generate secure token. 256 random bits need no slow hash (see #hashToken).
+    // 2. Email and IP limits, reserved before the link is sent (see #reserveMagicLink).
+    let throttle
+    let reserved
+    try {
+      if (!Odac.Ipc) throw new Error('Odac.Ipc is not available')
+      throttle = this.#magicLinkThrottle(email)
+      reserved = await this.#reserveMagicLink(throttle)
+    } catch (e) {
+      // An unenforceable limit must not turn into no limit: this endpoint sends email to any
+      // address without authentication.
+      console.error('Odac Auth Error: Magic link rate limit check failed:', e.message)
+      return {success: false, error: this.#__('Magic link login is temporarily unavailable.')}
+    }
+    if (!reserved.email.taken || !reserved.ip.taken) {
+      await this.#releaseMagicLink(throttle, reserved)
+      if (!reserved.email.taken)
+        return {success: false, error: this.#__('Too many login attempts. Please wait a while before trying again.')}
+      return {success: false, error: this.#__('Too many requests from this IP. Please wait a while.')}
+    }
+
+    // Cleanup: Remove expired tokens periodically
+    this.#cleanupExpiredMagicLinks(magicTable)
+
+    // The link goes out whether or not the address has an account: verifying it signs an
+    // existing user in or registers a new one, and the same answer for both hides which exist.
+
+    // 3. Generate secure token. 256 random bits need no slow hash (see #hashToken).
     const tokenRaw = nodeCrypto.randomBytes(32).toString('hex')
     const tokenHash = this.#hashToken(tokenRaw)
 
-    // 3. Save to DB. created_at is explicit for the same reason as the auth token timestamps.
-    await Odac.DB[magicTable].insert({
-      email: email,
-      token_hash: tokenHash,
-      ip: this.#request.ip,
-      browser: this.#request.header('user-agent'),
-      created_at: new Date(),
-      expires_at: new Date(Date.now() + 15 * 60 * 1000) // 15 mins
-    })
+    // 4. Save to DB. created_at is explicit for the same reason as the auth token timestamps.
+    try {
+      await Odac.DB[magicTable].insert({
+        email: email,
+        token_hash: tokenHash,
+        ip: this.#request.ip,
+        browser: this.#request.header('user-agent'),
+        created_at: new Date(),
+        expires_at: new Date(Date.now() + 15 * 60 * 1000) // 15 mins
+      })
+    } catch (e) {
+      await this.#releaseMagicLink(throttle, reserved)
+      throw e
+    }
 
-    // 4. Send Email
+    // 5. Send Email
     let link = `${baseUrl}/_odac/magic-verify?token=${tokenRaw}&email=${encodeURIComponent(email)}`
     if (options.redirect) link += `&redirect_url=${encodeURIComponent(options.redirect)}`
     // Where a failed link sends the visitor; checked against same-site paths when followed.
@@ -985,11 +965,12 @@ class Auth {
       if (!sent || sent.success === false) throw new Error(sent?.error || 'Mail delivery failed')
     } catch (e) {
       console.error('Magic Link Email Error:', e.message ?? e)
-      // The link never reached the inbox; drop it so it does not count against the limits.
+      // The link never reached the inbox: drop it and give its hits back to the limits.
       Odac.DB[magicTable]
         .where('token_hash', tokenHash)
         .delete()
         .catch(() => {})
+      await this.#releaseMagicLink(throttle, reserved)
       return {success: false, error: this.#__('Failed to send email')}
     }
 
@@ -1117,6 +1098,52 @@ class Auth {
       t.timestamp('created_at').defaultTo(Odac.DB.fn.now())
       t.timestamp('expires_at')
     })
+  }
+
+  // Magic-link limits live in Odac.Ipc, not in the link table: rows leave that table when a
+  // link is used or expires, so a client that opened its own links never filled the limit and
+  // the 1-hour window held only 15 minutes. The email key is a digest of the trimmed,
+  // lower-cased address, so case variants of one mailbox share a limit and the counter store
+  // holds no addresses.
+  #magicLinkThrottle(email) {
+    const config = Odac.Config.auth || {}
+    const address = String(email ?? '')
+      .trim()
+      .toLowerCase()
+    const digest = nodeCrypto.createHash('sha256').update(address).digest('hex')
+    // IPv6 clients are counted per network prefix: one subscriber owns a whole /64 or more.
+    const ip = ipScope(this.#request.ip, Odac.Config.request?.ipv6Prefix) || 'unknown'
+    return {
+      email: `auth:magic:email:${digest}`,
+      ip: `auth:magic:ip:${ip}`,
+      maxEmail: config.magicLinkMaxAttempts || 2,
+      maxIp: config.magicLinkMaxAttemptsPerIP || 5,
+      window: Math.ceil((config.magicLinkRateLimit || 60 * 60 * 1000) / 1000)
+    }
+  }
+
+  // Both hits are taken before the link is sent: checking first and counting after let
+  // concurrent requests all pass the limit. A take that fails gives back the one that succeeded
+  // before the error propagates, so a counter-store fault leaves no stray hit.
+  async #reserveMagicLink(throttle) {
+    const [email, ip] = await Promise.allSettled([
+      Odac.Ipc.take(throttle.email, throttle.maxEmail, throttle.window),
+      Odac.Ipc.take(throttle.ip, throttle.maxIp, throttle.window)
+    ])
+    const reserved = {email: email.value ?? {taken: false}, ip: ip.value ?? {taken: false}}
+    const failure = [email, ip].find(result => result.status === 'rejected')
+    if (!failure) return reserved
+    await this.#releaseMagicLink(throttle, reserved)
+    throw failure.reason
+  }
+
+  // Returns reserved hits whose link was never sent (refused by the other limit, or a failed
+  // insert or delivery), each only to the window it was taken from.
+  async #releaseMagicLink(throttle, reserved) {
+    const releases = []
+    if (reserved.email.taken) releases.push(Odac.Ipc.giveBack(throttle.email, reserved.email.window))
+    if (reserved.ip.taken) releases.push(Odac.Ipc.giveBack(throttle.ip, reserved.ip.window))
+    await Promise.all(releases).catch(() => {})
   }
 
   #cleanupExpiredMagicLinks(tableName) {

@@ -106,6 +106,12 @@ describe('Migration index introspection (PostgreSQL)', () => {
     expect(sql).toContain('ix.indpred IS NULL')
   })
 
+  it('skips covering indexes, whose INCLUDE columns are no part of the key', async () => {
+    const {conn} = fakePg({pg_index: {rows: []}})
+    await Migration._introspectIndexesPG(conn, 'domain')
+    expect(conn.raw.mock.calls[0][0]).toContain('ix.indnkeyatts = ix.indnatts')
+  })
+
   it('marks ownership by the Knex-derived name, including the 63-byte clip', async () => {
     const longCols = ['a_very_long_column_name_one', 'a_very_long_column_name_two']
     const longName = `domain_${longCols.join('_')}_index`.slice(0, 63)

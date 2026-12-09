@@ -130,9 +130,9 @@ Magic links usage is configured in your `odac.json` file under the `auth` object
     "magicLinkErrorRedirect": "/login", // Page failed links return to when the link names none
     "table": "users",                   // Table where users are stored
     "magicTable": "magic_links",        // Table to store tokens (auto-created)
-    "magicLinkRateLimit": 3600000,      // Rate limit window in ms (Default: 1 hour)
-    "magicLinkMaxAttempts": 2,          // Max emails per address per window
-    "magicLinkMaxAttemptsPerIP": 5,     // Max requests per IP per window
+    "magicLinkRateLimit": 3600000,      // Rate limit window in ms, from the first link (Default: 1 hour)
+    "magicLinkMaxAttempts": 2,          // Max links per address per window (Default: 2)
+    "magicLinkMaxAttemptsPerIP": 5,     // Max links per IP per window (Default: 5)
     "magicLinkSessionCooldown": 30000,  // Session cooldown in ms (Default: 30s)
     "passwordless": true,               // Optimization: Skip generating passwords for new users (Default: false)
     "passwordField": "password"         // Column name for password (Default: password)
@@ -157,10 +157,10 @@ The emailed link is built from `auth.magicLinkUrl`, then `url` (both may include
  
  ## Security & Best Practices
  
- 1.  **Rate Limiting**: Odac enforces a 3-layer defense system:
+ 1.  **Rate Limiting**: Odac enforces a 3-layer defense system. The email and IP limits count sent links in `Odac.Ipc` (shared by every worker, and by every host with the Redis driver), not rows of the link table, so opening a link or letting it expire does not give its allowance back. Each window opens with the first link and lasts `magicLinkRateLimit`. A link counts against both limits before it is sent, so simultaneous requests cannot slip past them; a request refused by one limit, or a link that could not be stored or delivered, counts against neither. When the counters cannot be reached, `magic()` refuses to send rather than send without a limit.
      *   **Session Cooldown**: immediate cookie-based block for rapid clicks (Default: 30s).
-     *   **IP Limit**: prevents mass attacks from a single source.
-     *   **Email Limit**: prevents spamming a specific user.
+     *   **IP Limit**: prevents mass attacks from a single source. An IPv6 client is counted per network, not per address: an IPv6 subscriber owns at least a /64 and could otherwise send every request from a fresh address. The network size is `request.ipv6Prefix` (Default: `64`, see [IPv6 clients and IP-based limits](../06-request-and-response/01-the-request-object-what-is-the-user-asking-for.md#ipv6-clients-and-ip-based-limits)). IPv4 addresses are counted one by one.
+     *   **Email Limit**: prevents spamming a specific user. Addresses are compared case-insensitively and without surrounding spaces, and the counter stores only a SHA-256 digest of the address.
  2.  **Token Security**: Tokens are hashed in the database (`token_hash`) using secure hashing algorithms. The raw token is only sent to the user's email and never stored.
  3.  **One-Time Use**: Tokens are immediately deleted upon successful verification or expiration.
  4.  **User Enumeration**: To prevent attackers from checking if an email exists in your system, the `magic` method (and the form) will return a "success" message even if the user does not exist.

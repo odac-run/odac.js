@@ -16,14 +16,78 @@ function sendToWorker(worker, message) {
 }
 
 // INCRBYFLOAT and its window expiry in one atomic step. TTL -1 means the key has no expiry: a new
-// key, or one left without it. A window count never goes below zero: a negative delta does not
-// create the key (its window already ended) and a count that reaches zero is removed.
+// key, or one left without it.
 const INCR_WITH_TTL =
-  "if tonumber(ARGV[1]) < 0 and redis.call('EXISTS', KEYS[1]) == 0 then return 0 end " +
   "local v = redis.call('INCRBYFLOAT', KEYS[1], ARGV[1]) " +
-  "if tonumber(v) <= 0 then redis.call('DEL', KEYS[1]) return 0 end " +
   "if redis.call('TTL', KEYS[1]) == -1 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end " +
   'return v'
+
+// take(): KEYS = counter, its window id; ARGV = limit, ttl (s), id for a new window.
+// A full window is left unchanged. A missing or non-positive count opens a new window under the
+// given id; a count found without an id (written by incrBy) is adopted under it with its expiry.
+const TAKE =
+  "local n = tonumber(redis.call('GET', KEYS[1]) or '0') or 0 " +
+  "if n >= tonumber(ARGV[1]) then return {0, n, redis.call('GET', KEYS[2]) or ''} end " +
+  'if n <= 0 then ' +
+  "redis.call('SET', KEYS[1], 1, 'EX', ARGV[2]) redis.call('SET', KEYS[2], ARGV[3], 'EX', ARGV[2]) " +
+  'return {1, 1, ARGV[3]} end ' +
+  "n = redis.call('INCR', KEYS[1]) " +
+  "local ms = redis.call('PTTL', KEYS[1]) " +
+  "if ms < 0 then redis.call('EXPIRE', KEYS[1], ARGV[2]) ms = tonumber(ARGV[2]) * 1000 end " +
+  "local w = redis.call('GET', KEYS[2]) " +
+  "if not w then w = ARGV[3] redis.call('SET', KEYS[2], w, 'PX', ms) end " +
+  'return {1, n, w}'
+
+// giveBack(): KEYS = counter, its window id; ARGV = window id. Nothing changes unless the
+// counter is still in that window; a count that reaches zero ends the window.
+const GIVE_BACK =
+  "if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end " +
+  "if redis.call('DECR', KEYS[1]) <= 0 then redis.call('DEL', KEYS[1], KEYS[2]) end " +
+  'return 1'
+
+// lclaim(): KEYS = list, claim hash; ARGV = owner. Claims the list's current head (or the head
+// an earlier claim named, taking it over) and returns it; the items stay in the list.
+const LCLAIM =
+  "local len = redis.call('LLEN', KEYS[1]) " +
+  "local n = tonumber(redis.call('HGET', KEYS[2], 'n') or '-1') " +
+  'if n < 0 then n = len elseif n > len then n = len end ' +
+  "if n == 0 then redis.call('DEL', KEYS[2]) return {} end " +
+  "redis.call('HSET', KEYS[2], 'owner', ARGV[1], 'n', n) " +
+  "return redis.call('LRANGE', KEYS[1], 0, n - 1)"
+
+// lsettle(): KEYS = list, claim hash, push targets...; ARGV = owner, one item count per target,
+// then the items of every target in order. Removes the claimed head, appends the items and
+// releases the claim, only while the claim is still the owner's. Items go in slices of 1000:
+// unpack() of a large table overflows the Lua stack.
+const LSETTLE =
+  "if redis.call('HGET', KEYS[2], 'owner') ~= ARGV[1] then return 0 end " +
+  "redis.call('LTRIM', KEYS[1], tonumber(redis.call('HGET', KEYS[2], 'n')), -1) " +
+  "redis.call('DEL', KEYS[2]) " +
+  'local pos = #KEYS ' +
+  'for i = 3, #KEYS do ' +
+  'local count = tonumber(ARGV[i - 1]) ' +
+  'local j = 0 ' +
+  'while j < count do ' +
+  'local last = math.min(j + 1000, count) ' +
+  "redis.call('RPUSH', KEYS[i], unpack(ARGV, pos + j, pos + last - 1)) " +
+  'j = last end ' +
+  'pos = pos + count end ' +
+  'return 1'
+
+// rpushCapped(): KEYS = list; ARGV = cap, then the items. Appends the leading items that fit
+// under the cap and returns {pushed, length}. Items go in slices of 1000 (see LSETTLE).
+const RPUSH_CAPPED =
+  "local len = redis.call('LLEN', KEYS[1]) " +
+  'local n = math.min(math.max(tonumber(ARGV[1]) - len, 0), #ARGV - 1) ' +
+  'local j = 0 ' +
+  'while j < n do ' +
+  'local last = math.min(j + 1000, n) ' +
+  "redis.call('RPUSH', KEYS[1], unpack(ARGV, j + 2, last + 1)) " +
+  'j = last end ' +
+  'return {n, len + n}'
+
+// Redis key holding the id of a take() counter's current window.
+const windowKey = key => `${key}:w`
 
 class Ipc extends EventEmitter {
   constructor() {
@@ -101,10 +165,9 @@ class Ipc extends EventEmitter {
    * instead of accumulating one key per client forever. A counter found without an expiry gets
    * one, so a key left behind without it (e.g. by an older version) still expires.
    *
-   * A windowed counter never goes below zero. A negative delta on a missing or expired key
-   * returns 0 without creating it, and a count that reaches zero is removed. Why: a caller that
-   * gives back an increment (a login attempt that was not a failure) can do so after the window
-   * ended; created anew, the key would start the next window below zero and grant extra hits.
+   * The count is signed: a negative delta on a missing or expired key creates it below zero.
+   * Use take() and giveBack() for a limit whose hits may be returned: a give-back sent with
+   * incrBy cannot tell the window it belongs to from the one that replaced it.
    *
    * On Redis the increment and the expiry run as one script: as two commands, a crash or a
    * failed EXPIRE between them left a counter that never expired, which turned a login
@@ -128,6 +191,56 @@ class Ipc extends EventEmitter {
    */
   async decrBy(key, delta) {
     return this.incrBy(key, -delta)
+  }
+
+  /**
+   * Takes one hit from a fixed-window limit, unless the window is already full.
+   *
+   * Why: a limiter that counts a hit before the work it guards (a login counted before its
+   * password check, so concurrent requests cannot all pass the limit) must be able to return
+   * hits that did not count. With incrBy, a return that lands after the window ended takes a
+   * hit off the next window, and a refused request still adds to a full counter. take() refuses
+   * a full window without changing it and names the window each hit went to, and giveBack()
+   * returns a hit only to that window.
+   *
+   * The window opens with the first hit and lasts `ttl` seconds; later hits never extend it.
+   * get(key) reads the count, so a limit can be checked without taking a hit.
+   *
+   * @param {string} key
+   * @param {number} limit - Hits a window holds (positive integer)
+   * @param {number} ttl - Window length in seconds (positive)
+   * @returns {Promise<{taken: boolean, count: number, window: string|null}>} taken is false when
+   *   the window was full; count is the window's count after the call; window identifies it for
+   *   giveBack() (null only when a full window carries no id).
+   */
+  async take(key, limit, ttl) {
+    if (!Number.isInteger(limit) || limit < 1) throw new TypeError('Ipc.take(): limit must be a positive integer')
+    if (!(ttl > 0)) throw new TypeError('Ipc.take(): ttl must be a positive number of seconds')
+    const window = require('node:crypto').randomUUID()
+    if (this.config.driver === 'redis') {
+      const [taken, count, id] = await this.redis.eval(TAKE, {
+        keys: [key, windowKey(key)],
+        arguments: [String(limit), String(Math.ceil(ttl)), window]
+      })
+      return {taken: Number(taken) === 1, count: Number(count), window: id || null}
+    }
+    return this._sendMemory('take', {key, limit, ttl, window})
+  }
+
+  /**
+   * Returns a hit taken with take(), if its window is still the current one.
+   * Why: a hit returned after its window ended must not cancel one counted in the next window.
+   * A window whose count reaches zero is closed, so the next take() opens a full one.
+   * @param {string} key
+   * @param {string} window - The window take() returned for the hit
+   * @returns {Promise<boolean>} true if the hit was returned
+   */
+  async giveBack(key, window) {
+    if (typeof window !== 'string' || window === '') return false
+    if (this.config.driver === 'redis') {
+      return Number(await this.redis.eval(GIVE_BACK, {keys: [key, windowKey(key)], arguments: [window]})) === 1
+    }
+    return this._sendMemory('giveBack', {key, window})
   }
 
   // --- Hash Operations ---
@@ -192,6 +305,32 @@ class Ipc extends EventEmitter {
   }
 
   /**
+   * Appends the leading items that fit under `cap`, as one atomic step.
+   * Why: a bounded queue checked with llen() and then filled with rpush() lets concurrent
+   * producers all read the same length and together push far past the bound. Here the length
+   * is read and the items appended in one step, so the list never exceeds `cap` through this
+   * method; the caller decides what to do with the items that did not fit (`items.slice(pushed)`).
+   * Redis: one Lua script. Memory: one action on the primary.
+   *
+   * @param {string} key
+   * @param {number} cap - Largest list length to fill up to (integer >= 1)
+   * @param {...*} items - Items to append, in order
+   * @returns {Promise<{pushed: number, length: number}>} Items appended and the list length after
+   * @throws {TypeError} When `cap` is not an integer >= 1.
+   */
+  async rpushCapped(key, cap, ...items) {
+    if (!Number.isInteger(cap) || cap < 1) throw new TypeError('ODAC: Ipc.rpushCapped() cap must be an integer >= 1')
+    if (this.config.driver === 'redis') {
+      const [pushed, length] = await this.redis.eval(RPUSH_CAPPED, {
+        keys: [key],
+        arguments: [String(cap), ...items.map(i => JSON.stringify(i))]
+      })
+      return {pushed: Number(pushed), length: Number(length)}
+    }
+    return this._sendMemory('rpushCapped', {key, cap, items})
+  }
+
+  /**
    * Why: Flush reads queued rows before writing them to the database.
    *
    * @param {string} key
@@ -251,6 +390,56 @@ class Ipc extends EventEmitter {
       return raw.map(i => JSON.parse(i))
     }
     return this._sendMemory('lrangeAndDel', {key})
+  }
+
+  /**
+   * Claims the items at the head of a list for processing, without removing them.
+   *
+   * Why: a consumer that drains a list (lrangeAndDel) holds the only copy of its items until
+   * it has handled them; if it crashes, or a call to put some back fails, they are gone, and a
+   * snapshot of the list taken meanwhile misses them. Claimed items stay in the list until
+   * lsettle() removes them in the same step that stores the outcome, so the list always holds
+   * every item not yet settled. The claim records the owner and the number of items claimed;
+   * items appended later are not part of it.
+   *
+   * A claim left by an earlier owner (a consumer that crashed) is taken over: the same items are
+   * returned and the earlier owner's lsettle() no longer applies. Processing is therefore
+   * at-least-once. Callers serialise consumers of one list (WriteBuffer holds its flush lock), so
+   * a claim is only taken over from an owner that crashed or lost that lock.
+   *
+   * @param {string} key - The list
+   * @param {string} claimKey - Where the claim is kept
+   * @param {string} owner - Token identifying this consumer
+   * @returns {Promise<Array>} The claimed items (empty when the list is empty)
+   */
+  async lclaim(key, claimKey, owner) {
+    if (this.config.driver === 'redis') {
+      const raw = await this.redis.eval(LCLAIM, {keys: [key, claimKey], arguments: [String(owner)]})
+      return (raw || []).map(i => JSON.parse(i))
+    }
+    return this._sendMemory('lclaim', {key, claimKey, owner: String(owner)})
+  }
+
+  /**
+   * Settles a claim: removes the claimed items from the list, appends `pushes` and releases the
+   * claim, as one atomic step.
+   * Why: storing the outcome (items to retry, items set aside) and removing the claimed items in
+   * separate calls loses items, or keeps them twice, when the consumer stops between them.
+   * @param {string} key - The list given to lclaim()
+   * @param {string} claimKey - The claim key given to lclaim()
+   * @param {string} owner - The owner given to lclaim()
+   * @param {Object<string, Array>} [pushes] - Items to append, by list key (the claimed list included)
+   * @returns {Promise<boolean>} false when the claim is no longer this owner's (nothing changed)
+   */
+  async lsettle(key, claimKey, owner, pushes = {}) {
+    const targets = Object.entries(pushes).filter(([, items]) => items.length > 0)
+    if (this.config.driver === 'redis') {
+      const args = [String(owner), ...targets.map(([, items]) => String(items.length))]
+      for (const [, items] of targets) for (const item of items) args.push(JSON.stringify(item))
+      const keys = [key, claimKey, ...targets.map(([target]) => target)]
+      return Number(await this.redis.eval(LSETTLE, {keys, arguments: args})) === 1
+    }
+    return this._sendMemory('lsettle', {key, claimKey, owner: String(owner), pushes: Object.fromEntries(targets)})
   }
 
   // --- Set Operations ---
@@ -652,25 +841,41 @@ class Ipc extends EventEmitter {
 
       // --- Atomic Counter ---
       case 'incrBy': {
-        const windowed = msg.ttl > 0
         let data = this._memoryStore.get(msg.key)
         if (!data || (data.expireAt !== Infinity && Date.now() > data.expireAt)) {
-          // Same rules as the Redis script: a give-back never opens a window below zero.
-          if (windowed && msg.delta < 0) {
-            this._memoryStore.delete(msg.key)
-            return 0
-          }
           data = {value: 0, expireAt: Infinity}
         }
-        // A counter without an expiry gets the window's.
-        if (windowed && data.expireAt === Infinity) data.expireAt = Date.now() + msg.ttl * 1000
+        // Same rule as the Redis script: a counter without an expiry gets the window's.
+        if (msg.ttl > 0 && data.expireAt === Infinity) data.expireAt = Date.now() + msg.ttl * 1000
         data.value = (typeof data.value === 'number' ? data.value : 0) + msg.delta
-        if (windowed && data.value <= 0) {
-          this._memoryStore.delete(msg.key)
-          return 0
-        }
         this._memoryStore.set(msg.key, data)
         return data.value
+      }
+
+      // --- Fixed-window limit (same rules as the TAKE / GIVE_BACK scripts) ---
+      case 'take': {
+        const now = Date.now()
+        let data = this._memoryStore.get(msg.key)
+        if (data && data.expireAt !== Infinity && now > data.expireAt) data = null
+        const count = data && typeof data.value === 'number' ? data.value : 0
+        if (count >= msg.limit) return {taken: false, count, window: data.window ?? null}
+        if (count <= 0) {
+          data = {value: 1, expireAt: now + msg.ttl * 1000, window: msg.window}
+        } else {
+          if (data.expireAt === Infinity) data.expireAt = now + msg.ttl * 1000
+          data.window ??= msg.window
+          data.value = count + 1
+        }
+        this._memoryStore.set(msg.key, data)
+        return {taken: true, count: data.value, window: data.window}
+      }
+      case 'giveBack': {
+        const data = this._memoryStore.get(msg.key)
+        if (!data || data.window !== msg.window) return false
+        if (data.expireAt !== Infinity && Date.now() > data.expireAt) return false
+        data.value -= 1
+        if (data.value <= 0) this._memoryStore.delete(msg.key)
+        return true
       }
 
       // --- Hash ---
@@ -697,6 +902,16 @@ class Ipc extends EventEmitter {
         this._memoryStore.set(msg.key, data)
         return data.value.length
       }
+      case 'rpushCapped': {
+        const data = this._memoryStore.get(msg.key)
+        const length = data && Array.isArray(data.value) ? data.value.length : 0
+        const pushed = Math.min(Math.max(msg.cap - length, 0), msg.items.length)
+        if (pushed === 0) return {pushed, length}
+        const entry = data && Array.isArray(data.value) ? data : {value: [], expireAt: Infinity}
+        for (let i = 0; i < pushed; i++) entry.value.push(msg.items[i])
+        this._memoryStore.set(msg.key, entry)
+        return {pushed, length: entry.value.length}
+      }
       case 'lrange': {
         const data = this._memoryStore.get(msg.key)
         if (!data || !Array.isArray(data.value)) return []
@@ -722,6 +937,36 @@ class Ipc extends EventEmitter {
         const items = data.value
         this._memoryStore.delete(msg.key)
         return items
+      }
+
+      case 'lclaim': {
+        const data = this._memoryStore.get(msg.key)
+        const list = data && Array.isArray(data.value) ? data.value : []
+        const claim = this._memoryStore.get(msg.claimKey)?.value
+        const n = Math.min(claim ? claim.n : list.length, list.length)
+        if (n === 0) {
+          this._memoryStore.delete(msg.claimKey)
+          return []
+        }
+        this._memoryStore.set(msg.claimKey, {value: {owner: msg.owner, n}, expireAt: Infinity})
+        return list.slice(0, n)
+      }
+      case 'lsettle': {
+        const claim = this._memoryStore.get(msg.claimKey)?.value
+        if (!claim || claim.owner !== msg.owner) return false
+        const data = this._memoryStore.get(msg.key)
+        if (data && Array.isArray(data.value)) {
+          data.value.splice(0, claim.n)
+          if (data.value.length === 0) this._memoryStore.delete(msg.key)
+        }
+        this._memoryStore.delete(msg.claimKey)
+        for (const [target, items] of Object.entries(msg.pushes)) {
+          const entry = this._memoryStore.get(target) || {value: [], expireAt: Infinity}
+          if (!Array.isArray(entry.value)) entry.value = []
+          for (const item of items) entry.value.push(item)
+          this._memoryStore.set(target, entry)
+        }
+        return true
       }
 
       // --- Set ---

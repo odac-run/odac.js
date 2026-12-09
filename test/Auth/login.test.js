@@ -1,3 +1,4 @@
+const cluster = require('node:cluster')
 const Auth = require('../../src/Auth.js')
 const Var = require('../../src/Var.js')
 
@@ -5,7 +6,7 @@ const Var = require('../../src/Var.js')
 // share one limit: per account + client IP, and per IP across all accounts.
 
 describe('Auth.login() throttling', () => {
-  let store
+  let Ipc
   let lookups
   const stored = new Var('s3cret').hash()
 
@@ -36,8 +37,10 @@ describe('Auth.login() throttling', () => {
     return query
   }
 
-  beforeEach(() => {
-    store = new Map()
+  beforeEach(async () => {
+    jest.resetModules()
+    Object.defineProperty(cluster, 'isPrimary', {value: true, configurable: true})
+    Ipc = require('../../src/Ipc')
     lookups = 0
     tokenInserts = []
     global.Odac = {
@@ -53,22 +56,20 @@ describe('Auth.login() throttling', () => {
           return tokensTable()
         }
       },
-      Ipc: {
-        get: async key => store.get(key) ?? null,
-        incrBy: async (key, delta, ttl) => {
-          store.set(key, (store.get(key) ?? 0) + delta)
-          store.set(`${key}#ttl`, ttl)
-          return store.get(key)
-        },
-        del: async key => store.delete(key)
-      },
+      Ipc,
       Var: value => new Var(value)
     }
+    await Ipc.init()
   })
 
-  afterEach(() => {
+  afterEach(async () => {
+    jest.useRealTimers()
+    await Ipc.close()
     delete global.Odac
   })
+
+  const IP_KEY = 'auth:login:ip:203.0.113.9'
+  const accountKey = () => [...Ipc._memoryStore.keys()].find(key => key.startsWith('auth:login:account:'))
 
   const fail = (auth = makeAuth(), email = 'a@example.com') => auth.login({email, password: 'wrong'})
 
@@ -93,12 +94,26 @@ describe('Auth.login() throttling', () => {
     await expect(makeAuth().loginThrottled({email: 'fresh@example.com', password: 'x'})).resolves.toBe(true)
   })
 
+  it('counts every address of one IPv6 /64 as one IP', async () => {
+    global.Odac.Config.auth.loginMaxAttemptsPerIP = 3
+    for (let i = 0; i < 3; i++) await fail(makeAuth(`2001:db8:1:2::${i.toString(16)}`), `user${i}@example.com`)
+
+    await expect(makeAuth('2001:db8:1:2:dead::1').loginThrottled({email: 'fresh@example.com', password: 'x'})).resolves.toBe(true)
+    await expect(makeAuth('2001:db8:1:3::1').loginThrottled({email: 'fresh@example.com', password: 'x'})).resolves.toBe(false)
+  })
+
+  it('keeps an account locked when the attacker moves inside its IPv6 /64', async () => {
+    for (let i = 0; i < 5; i++) await fail(makeAuth(`2001:db8:1:2::${i + 1}`))
+
+    await expect(makeAuth('2001:db8:1:2::ff').loginThrottled({email: 'a@example.com', password: 'x'})).resolves.toBe(true)
+  })
+
   it('counts failures in an expiring window', async () => {
     global.Odac.Config.auth.loginWindow = 10 * 60 * 1000
+    const take = jest.spyOn(Ipc, 'take')
     await fail()
 
-    const ttls = [...store.entries()].filter(([key]) => key.endsWith('#ttl')).map(([, ttl]) => ttl)
-    expect(ttls).toEqual([600, 600])
+    expect(take.mock.calls.map(([, , ttl]) => ttl)).toEqual([600, 600])
   })
 
   it('clears the account counter after a successful login', async () => {
@@ -132,26 +147,65 @@ describe('Auth.login() throttling', () => {
 
     expect(results.every(result => result === false)).toBe(true)
     expect(lookups).toBe(5)
-    // Refused attempts give their reservation back: only real failures are counted.
-    expect(store.get('auth:login:ip:203.0.113.9')).toBe(5)
+    // Refused attempts leave no trace: only real failures are counted.
+    expect(await Ipc.get(IP_KEY)).toBe(5)
   })
 
-  it('gives back only the counters a refused attempt did not exceed', async () => {
+  it('leaves a full counter unchanged and the other one as it was when an attempt is refused', async () => {
     for (let i = 0; i < 5; i++) await fail()
     for (let i = 0; i < 3; i++) await fail()
 
-    // The account window is full until it ends; giving back there could land in the next window.
-    const accountKey = [...store.keys()].find(key => key.startsWith('auth:login:account:') && !key.endsWith('#ttl'))
-    expect(store.get(accountKey)).toBe(8)
-    expect(store.get('auth:login:ip:203.0.113.9')).toBe(5)
+    expect(await Ipc.get(accountKey())).toBe(5)
+    expect(await Ipc.get(IP_KEY)).toBe(5)
+  })
+
+  it('does not lock an IP when attempts are refused while sign-ins are in flight', async () => {
+    global.Odac.Config.auth.loginMaxAttemptsPerIP = 3
+    const signIns = Array.from({length: 3}, () => makeAuth().login({email: 'a@example.com', password: 's3cret'}))
+    const refused = await Promise.all(Array.from({length: 5}, (_, i) => fail(makeAuth(), `other${i}@example.com`)))
+
+    expect(await Promise.all(signIns)).toEqual([true, true, true])
+    expect(refused.every(result => result === false)).toBe(true)
+    expect(await Ipc.get(IP_KEY)).toBeNull()
+    await expect(makeAuth().loginThrottled({email: 'fresh@example.com', password: 'x'})).resolves.toBe(false)
   })
 
   it('does not count a successful login against the IP limit', async () => {
     for (let i = 0; i < 3; i++) await fail(makeAuth(), `user${i}@example.com`)
     await expect(makeAuth().login({email: 'a@example.com', password: 's3cret'})).resolves.toBe(true)
 
-    expect(store.get('auth:login:ip:203.0.113.9')).toBe(3)
-    expect(store.get('auth:login:ip:203.0.113.9#ttl')).toBeGreaterThan(0)
+    expect(await Ipc.get(IP_KEY)).toBe(3)
+    expect(Ipc._memoryStore.get(IP_KEY).expireAt).toBeGreaterThan(Date.now())
+  })
+
+  it('does not take a late give-back from the attempts of the next window', async () => {
+    jest.useFakeTimers({now: 1_000_000, doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask']})
+    let release
+    Object.defineProperty(global.Odac.DB, 'users', {
+      configurable: true,
+      get: () => {
+        // The first lookup stalls past the window and then fails; later ones answer normally.
+        if (release) return usersTable()
+        return {
+          where() {
+            return this
+          },
+          then: (_resolve, reject) => {
+            release = () => reject(new Error('db down'))
+          }
+        }
+      }
+    })
+
+    const stalled = fail()
+    await new Promise(resolve => setImmediate(resolve))
+    jest.setSystemTime(1_000_000 + 16 * 60 * 1000)
+    await expect(fail()).resolves.toBe(false)
+    release()
+
+    await expect(stalled).rejects.toThrow('db down')
+    expect(await Ipc.get(accountKey())).toBe(1)
+    expect(await Ipc.get(IP_KEY)).toBe(1)
   })
 
   it('gives the attempt back when the lookup throws', async () => {
@@ -162,12 +216,12 @@ describe('Auth.login() throttling', () => {
     })
 
     await expect(fail()).rejects.toThrow('db down')
-    expect([...store.entries()].filter(([key]) => !key.endsWith('#ttl')).map(([, value]) => value)).toEqual([0, 0])
+    expect(Ipc._memoryStore.size).toBe(0)
   })
 
   it('does not throttle logins without a password (auto-login, magic link)', async () => {
     const auth = makeAuth()
     await expect(auth.loginThrottled({id: 1})).resolves.toBe(false)
-    expect(store.size).toBe(0)
+    expect(Ipc._memoryStore.size).toBe(0)
   })
 })

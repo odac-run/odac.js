@@ -78,6 +78,18 @@ describe('Hook', () => {
     expect(errors.some(e => e.includes('is not a function'))).toBe(true)
   })
 
+  it('keeps the handlers of a file an atomic save removed for a moment', async () => {
+    const dir = write({'auth.js': 'module.exports = {beforeLogin: async () => false}'})
+    await Hook.load(dir)
+    const stat = jest.spyOn(fs.promises, 'stat').mockRejectedValueOnce(Object.assign(new Error('gone'), {code: 'ENOENT'}))
+    try {
+      await expect(Hook.load(dir)).resolves.toBeUndefined()
+    } finally {
+      stat.mockRestore()
+    }
+    expect(Hook.has('auth', 'beforeLogin')).toBe(true)
+  })
+
   it('ignores files that are not JavaScript', async () => {
     await Hook.load(write({'auth.js.bak': 'module.exports = {login: () => 1}', 'README.md': '# hooks'}))
     expect(Hook.has('auth', 'login')).toBe(false)
@@ -163,6 +175,20 @@ let offset = 0
       {has: false, failed: true, value: null},
       {has: true, failed: false, value: 'v1'},
       {has: false, failed: false, value: null}
+    ])
+  })
+
+  it('keeps the handlers of a file caught empty mid-save, then loads the finished file', async () => {
+    const {results} = await run([
+      {files: [['auth.js', "module.exports = {login: () => 'v1'}", -60]]},
+      {files: [['auth.js', '', 0]]},
+      {files: [['auth.js', "module.exports = {login: () => 'v2'}", 1]]}
+    ])
+
+    expect(results).toEqual([
+      {has: true, failed: false, value: 'v1'},
+      {has: true, failed: false, value: 'v1'},
+      {has: true, failed: false, value: 'v2'}
     ])
   })
 

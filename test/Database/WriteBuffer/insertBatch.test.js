@@ -114,6 +114,36 @@ describe('WriteBuffer.insert() with an array of rows', () => {
     expect(await queued('ghost')).toEqual(rows(2))
   })
 
+  it('inserts no overflow row when a later chunk of the direct insert fails', async () => {
+    await setup({maxQueueLength: 1, insertBatchSize: 2})
+    const batch = [{id: 'q', path: '/'}, {id: 'a'}, {id: 'b'}, {id: 'c'}, {id: 'a'}]
+
+    await expect(writeBuffer.insert('default', 'hits', batch)).rejects.toThrow(/queue for hits is full/)
+    expect(await db('hits').count({n: '*'})).toEqual([{n: 0}])
+    expect(await queued('hits')).toEqual([{id: 'q', path: '/'}])
+  })
+
+  it('indexes the queue when a later chunk push fails, so the pushed rows are flushed', async () => {
+    await setup({maxQueueLength: 0})
+    const rpush = Odac.Ipc.rpush.bind(Odac.Ipc)
+    let calls = 0
+    jest.spyOn(Odac.Ipc, 'rpush').mockImplementation((...args) => (++calls === 2 ? Promise.reject(new Error('ipc down')) : rpush(...args)))
+
+    await expect(writeBuffer.insert('default', 'events', rows(1500))).rejects.toThrow('ipc down')
+    expect(await Odac.Ipc.smembers('wb:idx:queues')).toEqual(['default:events'])
+
+    await writeBuffer.flush()
+    expect(await db('events').count({n: '*'})).toEqual([{n: 1000}])
+  })
+
+  it('keeps concurrent arrays within maxQueueLength and inserts the rest directly', async () => {
+    await setup({maxQueueLength: 50})
+    await Promise.all(Array.from({length: 8}, (_, i) => writeBuffer.insert('default', 'events', rows(20, `w${i}-`))))
+
+    expect(await queued('events')).toHaveLength(50)
+    expect(await db('events').count({n: '*'})).toEqual([{n: 110}])
+  })
+
   it('auto-flushes once the array pushes the queue past maxQueueSize', async () => {
     await setup({maxQueueSize: 5, maxQueueLength: 0})
     await writeBuffer.insert('default', 'events', rows(6))

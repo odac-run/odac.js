@@ -2,6 +2,11 @@
 
 const {DIALECT, quoteIdent} = require('./ClickHouse')
 
+// A statement that returns rows, after any leading whitespace and comments. The alternatives
+// start with different characters and a block comment ends at its first `*/`, so the pattern
+// has one way to match and stays linear on any input.
+const LEADING_READ = /^(?:\s|--[^\n]*(?:\n|$)|\/\*(?:[^*]|\*(?!\/))*\*\/)*(?:select|show|describe|desc|exists|with)\b/i
+
 /**
  * Thin connection adapter over `@clickhouse/client` for ODAC.
  *
@@ -78,11 +83,13 @@ class ClickHouseAdapter {
 
   /**
    * Detects whether a statement returns rows (SELECT/SHOW/DESCRIBE/EXISTS/WITH) vs. a command.
+   * Leading `--` and block comments are skipped, so a commented read is not sent to exec(),
+   * which would return no rows.
    * @param {string} sql
    * @returns {boolean}
    */
   _isRead(sql) {
-    return /^\s*(select|show|describe|desc|exists|with)\b/i.test(sql)
+    return LEADING_READ.test(sql)
   }
 
   /**
@@ -128,7 +135,7 @@ class ClickHouseAdapter {
   async *stream(sql, params, options = {}) {
     if (!this._isRead(sql)) throw new TypeError('ODAC ClickHouse: stream() takes a read statement (SELECT, WITH, SHOW, DESCRIBE, EXISTS).')
     const request = {query: sql, format: 'JSONEachRow', ...bindParams(params)}
-    if (options.signal) request.abort_signal = options.signal
+    if (options?.signal) request.abort_signal = options.signal
 
     const resultSet = await this._conn().query(request)
     try {

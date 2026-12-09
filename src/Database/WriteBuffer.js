@@ -21,6 +21,7 @@ const nanoid = require('./nanoid')
  *   wb:b:{connection}:{table}:{where}:{column} — counter base from DB (number via set)
  *   wb:u:{connection}:{table}:{where}          — update fields (hash via hset)
  *   wb:q:{connection}:{table}                  — insert queue (list via rpush)
+ *   wb:qc:{connection}:{table}                 — claim on the queue head a flush is inserting
  *   wb:dlq:{connection}:{table}                — rows that kept failing to insert (dead letters)
  *   wb:idx:counters                            — set of active counter keys
  *   wb:idx:updates                             — set of active update keys
@@ -201,29 +202,45 @@ class WriteBuffer {
       this._overflowing.delete(queueKey)
     }
 
-    // An array fills only the room left under the cap; the rest goes straight to the database,
-    // exactly where the same rows passed one call at a time would have gone. A single row skips
-    // the extra llen round trip and is checked after its push, as before.
-    let toQueue = batch.length
-    if (cap > 0 && batch.length > 1) toQueue = Math.max(0, Math.min(batch.length, cap - (await Odac.Ipc.llen(key))))
-
+    // Rows fill only the room left under the cap, read and filled in one atomic step per chunk
+    // so concurrent producers cannot push the queue past it together; the rest goes straight
+    // to the database, exactly where the same rows passed one call at a time would have gone.
     let length = 0
-    for (let i = 0; i < toQueue; i += RPUSH_CHUNK) {
-      length = await Odac.Ipc.rpush(key, ...batch.slice(i, Math.min(i + RPUSH_CHUNK, toQueue)))
+    let queued = 0
+    try {
+      for (let i = 0; i < batch.length; i += RPUSH_CHUNK) {
+        const chunk = batch.slice(i, i + RPUSH_CHUNK)
+        if (cap > 0) {
+          const result = await Odac.Ipc.rpushCapped(key, cap, ...chunk)
+          length = result.length
+          queued += result.pushed
+          if (result.pushed < chunk.length) break
+        } else {
+          length = await Odac.Ipc.rpush(key, ...chunk)
+          queued += chunk.length
+        }
+      }
+    } catch (error) {
+      // Chunks already pushed are queued for good: index them, or no flush or checkpoint
+      // would see them until another insert reached this table.
+      if (queued > 0) await Odac.Ipc.sadd('wb:idx:queues', queueKey).catch(() => {})
+      throw error
     }
-    if (toQueue > 0) await Odac.Ipc.sadd('wb:idx:queues', queueKey)
-    if (cap > 0 && (toQueue < batch.length || length >= cap)) this._markOverflow(queueKey, table, Math.max(length, cap))
+    if (queued > 0) await Odac.Ipc.sadd('wb:idx:queues', queueKey)
+    if (cap > 0 && length >= cap) this._markOverflow(queueKey, table, length)
 
     // Auto-flush when queue exceeds threshold. One at a time per process: while the database
     // rejects the batch, every further insert would otherwise start another full attempt.
+    // Through flush(), under its lock: a second flusher of the same queue would take over the
+    // first one's claim and insert the same rows. A flush already running covers this queue.
     if (length >= this._config.maxQueueSize && !this._autoFlushing) {
       this._autoFlushing = true
-      void this._flushQueues(connection, table)
+      void this.flush(connection, table)
         .catch(() => {})
         .finally(() => (this._autoFlushing = false))
     }
 
-    if (toQueue < batch.length) return this._insertDirect(connection, table, batch.slice(toQueue))
+    if (queued < batch.length) return this._insertDirect(connection, table, batch.slice(queued))
     return true
   }
 
@@ -241,7 +258,9 @@ class WriteBuffer {
   /**
    * Inserts rows past the queue cap, so neither a dead database nor a lagging flush
    * grows the queue further. Buffering resumes once the queue length drops below the cap.
-   * Rows go in insertBatchSize chunks, each one statement.
+   * Rows go in insertBatchSize chunks, each one statement, inside one transaction so a failing
+   * chunk leaves none of the rows inserted and the caller can retry the call as a whole.
+   * ClickHouse has no transactions: there each chunk is atomic on its own.
    */
   async _insertDirect(connection, table, rows) {
     const knex = this._connections?.[connection]
@@ -249,10 +268,14 @@ class WriteBuffer {
     const size = this._config.insertBatchSize
     const isClickHouse = this._dialect(knex) === 'clickhouse'
     try {
-      for (let i = 0; i < rows.length; i += size) {
-        const chunk = rows.slice(i, i + size)
-        if (isClickHouse) await knex.insert(table, chunk)
-        else await knex(table).insert(chunk)
+      if (isClickHouse) {
+        for (let i = 0; i < rows.length; i += size) await knex.insert(table, rows.slice(i, i + size))
+      } else if (rows.length <= size) {
+        await knex(table).insert(rows)
+      } else {
+        await knex.transaction(async trx => {
+          for (let i = 0; i < rows.length; i += size) await trx(table).insert(rows.slice(i, i + size))
+        })
       }
     } catch (error) {
       throw new Error(`[WriteBuffer] Insert queue for ${table} is full and the direct insert failed: ${error?.message ?? error}`, {
@@ -318,11 +341,22 @@ class WriteBuffer {
    */
   async clearDeadLetters(connection, table) {
     const queueKey = `${connection}:${table}`
-    // Unindexed first: a letter pushed between the two steps is then either returned here or
-    // indexed again by its push. The other order could leave such a letter out of checkpoints.
-    await Odac.Ipc.srem('wb:idx:dlq', queueKey)
-    const letters = await Odac.Ipc.lrangeAndDel(`wb:dlq:${queueKey}`)
-    this._dropCheckpoint([`wb:d:${queueKey}`])
+    const listKey = `wb:dlq:${queueKey}`
+    // Drained before it is unindexed: a caller that stops between the steps (a crashed worker,
+    // an IPC timeout) leaves at most a stale index entry, never letters that checkpoints skip.
+    // A letter pushed after the drain whose own index add ran before srem is indexed again here,
+    // and its checkpoint is kept for the next snapshot to rewrite rather than dropped.
+    // Once drained, the letters exist only here: an index step that fails must not throw them away.
+    const letters = await Odac.Ipc.lrangeAndDel(listKey)
+    try {
+      await Odac.Ipc.srem('wb:idx:dlq', queueKey)
+      if ((await Odac.Ipc.llen(listKey)) > 0) await Odac.Ipc.sadd('wb:idx:dlq', queueKey)
+      else this._dropCheckpoint([`wb:d:${queueKey}`])
+    } catch (err) {
+      console.error(
+        JSON.stringify({level: 'WARN', message: 'WriteBuffer could not unindex cleared dead letters', queue: queueKey, error: err?.message})
+      )
+    }
     return letters
   }
 
@@ -334,18 +368,31 @@ class WriteBuffer {
   // the call stack and would stop recovery at startup.
   async _pushDeadLetters(queueKey, letters) {
     if (letters.length === 0) return
-    const key = `wb:dlq:${queueKey}`
-    const max = this._config.maxDeadLetters
-    const kept = max > 0 && letters.length > max ? letters.slice(-max) : letters
+    const kept = this._capDeadLetters(letters)
     let length = 0
     for (let i = 0; i < kept.length; i += RPUSH_CHUNK) {
-      length = await Odac.Ipc.rpush(key, ...kept.slice(i, i + RPUSH_CHUNK))
+      length = await Odac.Ipc.rpush(`wb:dlq:${queueKey}`, ...kept.slice(i, i + RPUSH_CHUNK))
     }
     await Odac.Ipc.sadd('wb:idx:dlq', queueKey)
-    let dropped = letters.length - kept.length
-    if (max > 0 && length > max) {
-      await Odac.Ipc.ltrim(key, -max, -1)
-      dropped += length - max
+    await this._trimDeadLetters(queueKey, letters.length - kept.length, length)
+  }
+
+  // The newest maxDeadLetters of a batch; older ones would be trimmed right after their push.
+  _capDeadLetters(letters) {
+    const max = this._config.maxDeadLetters
+    return max > 0 && letters.length > max ? letters.slice(-max) : letters
+  }
+
+  // Trims the list to maxDeadLetters (length unknown: read it) and logs what was dropped.
+  async _trimDeadLetters(queueKey, dropped, length) {
+    const key = `wb:dlq:${queueKey}`
+    const max = this._config.maxDeadLetters
+    if (max > 0) {
+      length ??= await Odac.Ipc.llen(key)
+      if (length > max) {
+        await Odac.Ipc.ltrim(key, -max, -1)
+        dropped += length - max
+      }
     }
     if (dropped === 0) return
     console.error(
@@ -492,6 +539,15 @@ class WriteBuffer {
     }
   }
 
+  /**
+   * Inserts each queue's rows and stores the outcome.
+   * Why: the rows being inserted stay at the head of their queue, under a claim, until one atomic
+   * lsettle() removes them together with re-queuing the failed rows and adding the dead letters.
+   * A flusher that crashes, or an Ipc call that fails, at any point therefore leaves every row in
+   * the queue (and in checkpoints, which read the queue), never only in a process's memory; the
+   * next flush takes the claim over. A crash after rows were inserted but before the settle
+   * inserts them again: delivery is at-least-once.
+   */
   async _flushQueues(filterConnection, filterTable, guard = {lost: false}) {
     const queueKeys = await Odac.Ipc.smembers('wb:idx:queues')
     if (queueKeys.length === 0) return
@@ -505,9 +561,14 @@ class WriteBuffer {
       const knex = this._connections[connection]
       if (!knex) continue
 
-      // Atomic drain — reads all rows and clears the list in one step
-      const items = (await Odac.Ipc.lrangeAndDel(`wb:q:${queueKey}`)).map(item => this._unwrapQueued(item))
-      if (items.length === 0) continue
+      const listKey = `wb:q:${queueKey}`
+      const claimKey = `wb:qc:${queueKey}`
+      const owner = nanoid(21)
+      const items = (await Odac.Ipc.lclaim(listKey, claimKey, owner)).map(item => this._unwrapQueued(item))
+      if (items.length === 0) {
+        await this._unindexQueue(queueKey)
+        continue
+      }
 
       let failed
       try {
@@ -517,38 +578,54 @@ class WriteBuffer {
         failed = items.map(item => ({item, error: err}))
       }
 
-      if (failed.length === 0) {
-        await Odac.Ipc.srem('wb:idx:queues', queueKey)
-        this._dropCheckpoint([`wb:q:${queueKey}`])
-        continue
-      }
-
       // Every row failing while the database answers points at the rows; otherwise it is an
       // outage, which must not use up the rows' attempts.
-      const rowsAtFault = failed.length < items.length || (await this._reachable(knex))
+      const rowsAtFault = failed.length > 0 && (failed.length < items.length || (await this._reachable(knex)))
+      const retry = []
       const dead = []
       for (const {item, error} of failed) {
         const attempts = rowsAtFault ? item.attempts + 1 : item.attempts
         if (attempts >= this._config.maxInsertAttempts) dead.push({row: item.row, error: String(error?.message ?? error), at: Date.now()})
-        else await Odac.Ipc.rpush(`wb:q:${queueKey}`, {[ATTEMPTS]: attempts, row: item.row})
+        else retry.push({[ATTEMPTS]: attempts, row: item.row})
+      }
+
+      const letters = this._capDeadLetters(dead)
+      // Indexed before the letters exist: a stale index entry is harmless, letters outside the
+      // index would be left out of checkpoints.
+      if (letters.length > 0) await Odac.Ipc.sadd('wb:idx:dlq', queueKey)
+      const settled = await Odac.Ipc.lsettle(listKey, claimKey, owner, {[listKey]: retry, [`wb:dlq:${queueKey}`]: letters})
+      if (!settled) {
+        console.error(
+          `\x1b[31m[WriteBuffer]\x1b[0m Queue claim for ${table} was taken over by another flush; its outcome is left to that flush.`
+        )
+        continue
       }
 
       if (dead.length > 0) {
-        await this._pushDeadLetters(queueKey, dead)
+        await this._trimDeadLetters(queueKey, dead.length - letters.length)
         console.error(
           `\x1b[31m[WriteBuffer]\x1b[0m ${dead.length} row(s) for ${table} failed ${this._config.maxInsertAttempts} times and were moved to the dead-letter list (wb:dlq:${queueKey}). Last error: ${dead[dead.length - 1].error}`
         )
       }
-
-      const requeued = failed.length - dead.length
-      if (requeued > 0) {
-        console.error(`\x1b[31m[WriteBuffer]\x1b[0m Queue flush failed for ${table} (${requeued} row(s) kept):`, failed[0].error?.message)
+      if (retry.length > 0) {
+        console.error(
+          `\x1b[31m[WriteBuffer]\x1b[0m Queue flush failed for ${table} (${retry.length} row(s) kept):`,
+          failed[0].error?.message
+        )
       } else {
-        await Odac.Ipc.srem('wb:idx:queues', queueKey)
+        await this._unindexQueue(queueKey)
       }
-      // Some rows may have been inserted: the old checkpoint would replay them.
-      if (failed.length < items.length || dead.length > 0) await this._rewriteQueueCheckpoint(queueKey)
+      // The checkpoint still holds the inserted rows (it would replay them) and not rows queued
+      // since; rewritten from the queue as it is now.
+      await this._rewriteQueueCheckpoint(queueKey)
     }
+  }
+
+  // Unindexes an empty queue. A row pushed meanwhile whose own index add ran before srem is
+  // indexed again here: an unindexed queue is neither flushed nor checkpointed.
+  async _unindexQueue(queueKey) {
+    await Odac.Ipc.srem('wb:idx:queues', queueKey)
+    if ((await Odac.Ipc.llen(`wb:q:${queueKey}`)) > 0) await Odac.Ipc.sadd('wb:idx:queues', queueKey)
   }
 
   /**

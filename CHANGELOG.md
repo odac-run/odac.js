@@ -1,13 +1,25 @@
+## v1.8.7 (2026-12-03)
+
+### 📚 Documentation
+
+- **view:** describe the skeleton-change answer and the X-Odac-Page contract
+
+### 🛠️ Fixes & Improvements
+
+- **token:** improve tokenAsync handling and response resolution
+- **view:** skip rendering and X-Odac-Page when a navigation changes skeleton
+
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
+
+## v1.8.6 (2026-12-02)
 
 ### ✨ What's New
 
 - **buffer:** accept an array of rows in buffer.insert()
 - **clickhouse:** bind raw/query/exec parameters server-side
 - **clickhouse:** stream read results row by row
-- **request:** add rawBody method for accessing unmodified request body
 
 ### 🛠️ Fixes & Improvements
 
@@ -19,9 +31,17 @@ Powered by [⚡ ODAC](https://odac.run)
 
 Powered by [⚡ ODAC](https://odac.run)
 
+## v1.8.5 (2026-11-30)
+
+### ✨ What's New
+
+- **request:** add rawBody method for accessing unmodified request body
+
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
+
+## v1.8.4 (2026-11-24)
 
 ### ✨ What's New
 
@@ -40,6 +60,8 @@ Powered by [⚡ ODAC](https://odac.run)
 
 Powered by [⚡ ODAC](https://odac.run)
 
+## v1.8.3 (2026-11-18)
+
 ### 🛠️ Fixes & Improvements
 
 - **auth:** refuse sign-ins when hook/auth.js fails to load
@@ -54,6 +76,8 @@ Powered by [⚡ ODAC](https://odac.run)
 
 Powered by [⚡ ODAC](https://odac.run)
 
+## v1.8.2 (2026-11-14)
+
 ### ✨ What's New
 
 - **lang:** answer forms in the page language, add Mail#lang and translate framework messages
@@ -64,6 +88,8 @@ Powered by [⚡ ODAC](https://odac.run)
 
 Powered by [⚡ ODAC](https://odac.run)
 
+## v1.8.1 (2026-11-14)
+
 ### 🛠️ Fixes & Improvements
 
 - **forms:** support translations in odac:submit text, loading and body
@@ -73,6 +99,8 @@ Powered by [⚡ ODAC](https://odac.run)
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
+
+## v1.8.0 (2026-11-14)
 
 ### ⚙️ Engine Tuning
 
@@ -107,6 +135,8 @@ Powered by [⚡ ODAC](https://odac.run)
 
 Powered by [⚡ ODAC](https://odac.run)
 
+## v1.7.0 (2026-11-12)
+
 ### ✨ What's New
 
 - **lang:** declare the served language on the page and survive broken language files
@@ -121,6 +151,8 @@ Powered by [⚡ ODAC](https://odac.run)
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
+
+## v1.6.0 (2026-11-12)
 
 ### minor
 
@@ -228,6 +260,8 @@ Powered by [⚡ ODAC](https://odac.run)
 
 Powered by [⚡ ODAC](https://odac.run)
 
+## v1.5.3 (2026-11-03)
+
 ### 🛠️ Fixes & Improvements
 
 - serve HEAD requests on GET routes without bypassing CSRF
@@ -237,6 +271,8 @@ Powered by [⚡ ODAC](https://odac.run)
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
+
+## v1.5.2 (2026-11-02)
 
 ### 🛠️ Fixes & Improvements
 
@@ -249,6 +285,8 @@ Powered by [⚡ ODAC](https://odac.run)
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
+
+## v1.5.1 (2026-08-24)
 
 ### doc
 
@@ -263,6 +301,8 @@ Powered by [⚡ ODAC](https://odac.run)
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
+
+## v1.5.0 (2026-08-07)
 
 ### ✨ What's New
 
@@ -280,6 +320,8 @@ Powered by [⚡ ODAC](https://odac.run)
 
 Powered by [⚡ ODAC](https://odac.run)
 
+## v1.4.19 (2026-08-01)
+
 ### ✨ What's New
 
 - add automatic downsampling (rollup) support for ClickHouse
@@ -289,6 +331,8 @@ Powered by [⚡ ODAC](https://odac.run)
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
+
+## v1.4.18 (2026-07-22)
 
 ### ✨ What's New
 
@@ -319,6 +363,8 @@ Powered by [⚡ ODAC](https://odac.run)
 
 Powered by [⚡ ODAC](https://odac.run)
 
+## v1.4.17 (2026-07-11)
+
 ### 🛠️ Fixes & Improvements
 
 - repair broken redis pub/sub delivery and align unsubscribe() across drivers
@@ -330,6 +376,8 @@ Powered by [⚡ ODAC](https://odac.run)
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
+
+## v1.4.16 (2026-07-05)
 
 ### ✨ What's New
 
@@ -348,6 +396,8 @@ Powered by [⚡ ODAC](https://odac.run)
 
 Powered by [⚡ ODAC](https://odac.run)
 
+## v1.4.15 (2026-06-27)
+
 ### 🛠️ Fixes & Improvements
 
 - **docs:** update references from 'odac' to 'Odac' for consistency
@@ -360,6 +410,8 @@ Powered by [⚡ ODAC](https://odac.run)
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
+
+## v1.4.14 (2026-05-24)
 
 ### 🛠️ Fixes & Improvements
 
@@ -374,6 +426,8 @@ Powered by [⚡ ODAC](https://odac.run)
 
 Powered by [⚡ ODAC](https://odac.run)
 
+## v1.4.13 (2026-05-23)
+
 ### 🛠️ Fixes & Improvements
 
 - **form:** enhance form handling with metadata and improved parsing logic
@@ -385,6 +439,8 @@ Powered by [⚡ ODAC](https://odac.run)
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
+
+## v1.4.12 (2026-05-11)
 
 ### 📚 Documentation
 
@@ -402,6 +458,8 @@ Powered by [⚡ ODAC](https://odac.run)
 
 Powered by [⚡ ODAC](https://odac.run)
 
+## v1.4.11 (2026-04-21)
+
 ### ✨ What's New
 
 - add esbuild-powered JS/TS frontend pipeline
@@ -417,6 +475,8 @@ Powered by [⚡ ODAC](https://odac.run)
 
 Powered by [⚡ ODAC](https://odac.run)
 
+## v1.4.10 (2026-04-13)
+
 ### 🛠️ Fixes & Improvements
 
 - **cache:** preserve Knex chain for insert operations during invalidation
@@ -431,6 +491,8 @@ Powered by [⚡ ODAC](https://odac.run)
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
+
+## v1.4.9 (2026-04-10)
 
 ### ⚙️ Engine Tuning
 
@@ -460,6 +522,8 @@ Powered by [⚡ ODAC](https://odac.run)
 
 Powered by [⚡ ODAC](https://odac.run)
 
+## v1.4.8 (2026-04-03)
+
 ### ✨ What's New
 
 - **database:** add Write-Behind Cache with counter, update, and batch insert buffering
@@ -476,6 +540,8 @@ Powered by [⚡ ODAC](https://odac.run)
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
+
+## v1.4.7 (2026-03-30)
 
 ### ⚙️ Engine Tuning
 
@@ -496,6 +562,8 @@ Powered by [⚡ ODAC](https://odac.run)
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
+
+## v1.4.6 (2026-03-28)
 
 ### ⚙️ Engine Tuning
 
@@ -518,6 +586,8 @@ Powered by [⚡ ODAC](https://odac.run)
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
+
+## v1.4.5 (2026-03-25)
 
 ### security
 
@@ -547,40 +617,7 @@ Powered by [⚡ ODAC](https://odac.run)
 
 Powered by [⚡ ODAC](https://odac.run)
 
-### doc
-
-- Introduce WebSocket routing and controllers, update request handling, and refactor language and validator modules to use async operations.
-
-### ⚙️ Engine Tuning
-
-- **view:** extract <odac:img> parsing to Image.parse() method
-
-### ✨ What's New
-
-- **image:** add Odac.image() API for programmatic image URL generation
-- **view:** add <odac:img> tag with on-demand image processing
-- **view:** add warning message when sharp dependency is unavailable
-- **view:** implement human-readable cache filenames and mtime-based cache busting
-
-### 📚 Documentation
-
-- **steering:** correct module system standard to explicitly dictate CommonJS preserving architectural consistency
-- **View/Image:** correct cache eviction jsdoc from LRU to FIFO reflecting O(1) performance trait
-
-### 🛠️ Fixes & Improvements
-
-- **auth:** prevent duplicate login tokens during magic link verification
-- Refactor `fs` module usage to `node:fs` and `fs.promises`, and update string manipulation from `substr` to `slice`.
-- **request:** use global.Odac namespace for consistent access
-- **route:** improve controller loading error handling with specific error messages
-- **route:** update inline function reference on hot reload
-- **View/Image:** clamp unrequested output formats to supported whitelist to prevent processing crashes
-
-
-
----
-
-Powered by [⚡ ODAC](https://odac.run)
+## v1.4.4 (2026-03-19)
 
 ### doc
 
@@ -616,6 +653,43 @@ Powered by [⚡ ODAC](https://odac.run)
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
+
+### doc
+
+- Introduce WebSocket routing and controllers, update request handling, and refactor language and validator modules to use async operations.
+
+### ⚙️ Engine Tuning
+
+- **view:** extract <odac:img> parsing to Image.parse() method
+
+### ✨ What's New
+
+- **image:** add Odac.image() API for programmatic image URL generation
+- **view:** add <odac:img> tag with on-demand image processing
+- **view:** add warning message when sharp dependency is unavailable
+- **view:** implement human-readable cache filenames and mtime-based cache busting
+
+### 📚 Documentation
+
+- **steering:** correct module system standard to explicitly dictate CommonJS preserving architectural consistency
+- **View/Image:** correct cache eviction jsdoc from LRU to FIFO reflecting O(1) performance trait
+
+### 🛠️ Fixes & Improvements
+
+- **auth:** prevent duplicate login tokens during magic link verification
+- Refactor `fs` module usage to `node:fs` and `fs.promises`, and update string manipulation from `substr` to `slice`.
+- **request:** use global.Odac namespace for consistent access
+- **route:** improve controller loading error handling with specific error messages
+- **route:** update inline function reference on hot reload
+- **View/Image:** clamp unrequested output formats to supported whitelist to prevent processing crashes
+
+
+
+---
+
+Powered by [⚡ ODAC](https://odac.run)
+
+## v1.4.3 (2026-03-10)
 
 ### ⚙️ Engine Tuning
 
@@ -645,6 +719,8 @@ Powered by [⚡ ODAC](https://odac.run)
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
+
+## v1.4.2 (2026-03-03)
 
 ### doc
 
@@ -681,6 +757,8 @@ Powered by [⚡ ODAC](https://odac.run)
 
 Powered by [⚡ ODAC](https://odac.run)
 
+## v1.4.1 (2026-02-26)
+
 ### doc
 
 - enhance AI skills documentation with structured YAML front matter and detailed descriptions
@@ -706,6 +784,8 @@ Powered by [⚡ ODAC](https://odac.run)
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
+
+## v1.4.0 (2026-02-25)
 
 ### ⚙️ Engine Tuning
 
@@ -739,6 +819,8 @@ Powered by [⚡ ODAC](https://odac.run)
 
 Powered by [⚡ ODAC](https://odac.run)
 
+## v1.3.0 (2026-02-19)
+
 ### ⚙️ Engine Tuning
 
 - Improve disposable domain cache management by relocating the cache path, ensuring directory existence, and standardizing error logging.
@@ -770,6 +852,8 @@ Powered by [⚡ ODAC](https://odac.run)
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
+
+## v1.2.0 (2026-02-09)
 
 ### agent
 
@@ -837,6 +921,8 @@ Powered by [⚡ ODAC](https://odac.run)
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
+
+## v1.1.0 (2026-01-11)
 
 ### Fix
 
@@ -955,6 +1041,8 @@ Powered by [⚡ ODAC](https://odac.run)
 
 Powered by [⚡ ODAC](https://odac.run)
 
+## v1.0.1 (2025-12-21)
+
 ### 🛠️ Fixes & Improvements
 
 - Simplify project initialization by removing directory emptiness validation and extraneous comments.
@@ -964,6 +1052,8 @@ Powered by [⚡ ODAC](https://odac.run)
 ---
 
 Powered by [⚡ ODAC](https://odac.run)
+
+## v1.0.0 (2025-12-20)
 
 ### Framework
 

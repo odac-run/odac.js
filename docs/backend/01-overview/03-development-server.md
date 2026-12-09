@@ -38,9 +38,11 @@ Part refreshes keep the scroll position and do not add a history entry. `Odac.ac
 
 `view/css/`, `view/js/` and `view/mail/` are not watched directly: their compiled output in `public/` is (mail templates are not shown in pages). Saved language files appear on the next navigation.
 
-**How it works:** the server watches the project with `fs.watch` and pushes each change to open tabs over a Server-Sent Events stream at `/_odac/dev`. Bursts of saves within 100 ms become one update. Only part names and public stylesheet URLs are sent, never server file paths. The stream and the `data-odac-dev` marker on `<html>` exist only in debug mode; production (`odac start`) has neither, and the route is not registered.
+**How it works:** the server watches the project with `fs.watch` and pushes each change to open tabs over a Server-Sent Events stream at `/_odac/dev`. Bursts of saves within 100 ms become one update. Only part names and public stylesheet URLs are sent, never server file paths. Updates are numbered and each page is rendered with the current number (`data-odac-dev="<n>"`), so changes saved while a page was still loading — a stylesheet Tailwind finishes writing just after the page reloaded, for example — are sent to it as soon as it connects instead of being lost. A page more than 32 updates behind, or one served before the server restarted, reloads. The stream and the `data-odac-dev` marker on `<html>` exist only in debug mode; production (`odac start`) has neither, and the route is not registered.
 
 Where `fs.watch` reports nothing (some network or VM mounts), the server still picks up code changes within 5 seconds, but the browser is not notified; refresh it yourself.
+
+A file that fails to load, such as a half-saved edit, keeps its previous version and its error is logged; a route file that fails also keeps its cron jobs. Reloads never act on a save still in progress: a file your editor briefly removes while saving (atomic save) is picked up on the next cycle without disturbing the others, a file found empty within a second of being written keeps its previous version until the content lands (a file you leave empty is loaded as such), and a route file that changes while it loads keeps its existing routes until the finished file is loaded. A class or middleware that failed is retried every 5 seconds, so adding a module it was missing loads it without saving the file again; the same error is logged only once.
 
 ### Production Build (`build`)
 

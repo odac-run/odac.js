@@ -1,4 +1,5 @@
 const nodeCrypto = require('crypto')
+const {ipScope} = require('../Request/IpScope.js')
 
 const KEY_PREFIX = 'odac:ratelimit:'
 
@@ -13,7 +14,8 @@ let anonymousLimiters = 0
  *
  * @param {{max: number, window?: number, key?: function, name?: string}} options
  *   `max` requests per `window` milliseconds (default 60000), counted per key.
- *   `key(Odac)` returns the client identity (default: client IP); returning
+ *   `key(Odac)` returns the client identity (default: client IP, IPv6 grouped per
+ *   `request.ipv6Prefix` network, see ipScope()); returning
  *   null, undefined or '' exempts that request.
  * @param {string} scope Bucket name shared by every route using this limit.
  * @returns {{max: number, window: number, key: function|null, scope: string}}
@@ -28,7 +30,7 @@ function normalize(options, scope) {
 }
 
 function identity(Odac, limit) {
-  if (!limit.key) return Odac.Request.ip ?? ''
+  if (!limit.key) return ipScope(Odac.Request.ip, Odac.Config?.request?.ipv6Prefix)
   const value = limit.key(Odac)
   return value === null || value === undefined || value === '' ? null : String(value)
 }

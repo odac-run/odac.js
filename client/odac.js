@@ -926,8 +926,9 @@ if (typeof window !== 'undefined') {
     #takeToken() {
       this.#token.hash = this.#token.hash.filter(n => n)
       const token = this.#token.hash.shift()
-      // Keep one token in reserve so the next caller rarely has to wait.
-      if (!this.#token.hash.length) this.#requestToken()
+      // Keep one token in reserve so the next caller rarely has to wait. Only after handing
+      // one out: when the request just failed, asking again at once doubles the failing traffic.
+      if (token && !this.#token.hash.length) this.#requestToken()
       return token
     }
 
@@ -1407,12 +1408,14 @@ if (typeof window !== 'undefined') {
      * Connects to the debug-mode change stream when the server marked the page with it.
      * Why: saved views, styles and code appear in the open tab without a manual refresh. An
      * EventSource reconnects on its own; a reconnect after a lost connection means the server
-     * restarted (and may run new code), so the page reloads.
+     * restarted (and may run new code), so the page reloads. The page sends the update number
+     * it was rendered at, so changes made while it loaded are sent to it once it connects.
      */
     #initDev() {
-      if (typeof EventSource === 'undefined' || document.documentElement.dataset?.odacDev === undefined) return
+      const version = document.documentElement.dataset?.odacDev
+      if (typeof EventSource === 'undefined' || version === undefined) return
       let lost = false
-      const source = new EventSource('/_odac/dev')
+      const source = new EventSource(/^\d+$/.test(version) ? `/_odac/dev?v=${version}` : '/_odac/dev')
       source.onopen = () => {
         if (lost) window.location.reload()
       }

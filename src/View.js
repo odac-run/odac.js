@@ -68,9 +68,13 @@ class View {
   #helpers
   // `once` blocks and stack pushes of this response (see Component.createState()).
   #state = Component.createState()
+  // Dev reload update number, read before any view file so a change saved while this page
+  // renders is replayed to it rather than lost (debug mode only).
+  #devVersion = null
 
   constructor(odac) {
     this.#odac = odac
+    if (odac.Config?.debug) this.#devVersion = global.Odac?.Route?.devVersion ?? null
 
     if (!global.Odac?.View?.EarlyHints) {
       const config = odac.Config?.earlyHints
@@ -219,7 +223,11 @@ class View {
       // analytics counts such a response as a pageview), so it must never be set on an answer
       // that makes the browser load the full document, which is counted on its own.
       this.#odac.Request.header('X-Odac-Page', this.#odac.Request.page || '')
-      this.#languageHeaders(served, ['X-Odac', 'X-Odac-Lang'])
+      // Every request header that shapes this body is listed, so a browser or CDN honouring an
+      // Odac.cache() TTL never hands one client's parts to another client that holds a
+      // different skeleton (X-Odac-Skeleton), asked for other parts (X-Odac-Load) or already
+      // has other parts (X-Odac-Parts).
+      this.#languageHeaders(served, ['X-Odac', 'X-Odac-Lang', 'X-Odac-Skeleton', 'X-Odac-Load', 'X-Odac-Parts'])
 
       // A re-rendered part replaces the stack markers it contains; the browser inserts this
       // response's pushes into them (and into the markers it already has) from `stacks`.
@@ -533,7 +541,7 @@ class View {
       }
       // Tells odac.js to listen for dev reload changes; the endpoint exists only in debug mode.
       if (this.#odac.Config?.debug && !attrs.includes('data-odac-dev')) {
-        updates.push('data-odac-dev')
+        updates.push(this.#devVersion === null ? 'data-odac-dev' : `data-odac-dev="${this.#devVersion}"`)
       }
 
       // Embed current parts manifest for client-side diffing on first load
