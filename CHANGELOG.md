@@ -1,3 +1,36 @@
+## v1.8.8 (2026-12-09)
+
+### 📚 Documentation
+
+- **request:** make the webhook HMAC example reject bad input instead of throwing
+- **view:** describe the skeleton-change answer and the X-Odac-Page contract
+
+### 🛠️ Fixes & Improvements
+
+- **auth:** count magic links in Ipc instead of link table rows
+- **auth:** give login attempts back only to the window they were taken from
+- **clickhouse:** read past leading comments and accept null stream options
+- **client:** refill the token reserve only after handing out a token
+- **database:** drain dead letters before unindexing them in clearDeadLetters
+- **database:** keep an array insert whole when a chunk fails
+- **database:** keep buffer.insert() within maxQueueLength under concurrency
+- **database:** keep queued rows in the queue until a flush stores their outcome
+- **dev:** keep hot reload from acting on saves still in progress
+- **dev:** retry a class or middleware that failed on a missing dependency
+- **migration:** skip PostgreSQL covering indexes when reading indexes
+- **request:** return a copy of the body from rawBody()
+- **request:** settle rawBody() when the client leaves and match multipart case-insensitively
+- **security:** count IPv6 clients per network in IP-based limits
+- **token:** improve tokenAsync handling and response resolution
+- **view:** skip rendering and X-Odac-Page when a navigation changes skeleton
+- **view:** vary a navigation answer by the client state that shapes it
+
+
+
+---
+
+Powered by [⚡ ODAC](https://odac.run)
+
 ## v1.8.7 (2026-12-03)
 
 ### 📚 Documentation
