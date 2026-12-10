@@ -79,6 +79,26 @@ class Internal {
     Odac.Lang.set(formData.lang)
   }
 
+  /**
+   * Serves a form submission in the context of the page that rendered the form: its language
+   * (bindLanguage) and its route params.
+   * Why: the URL a form posts to has no params of the page, so an `action` that reads
+   * `Odac.Request.data.url` (the project or organization of `/@{org}/{project}/...`) would act
+   * outside the page it was submitted from. The params come from the session record the server
+   * wrote at render time, never from the request, and only fill keys the submit URL lacks.
+   * @param {object} Odac The request's Odac instance.
+   * @param {object} formData The form's session record (see Form.storeConfig).
+   */
+  static bindContext(Odac, formData) {
+    this.bindLanguage(Odac, formData)
+    const params = formData?.params
+    const url = Odac.Request?.data?.url
+    if (!params || typeof params !== 'object' || !url || typeof url !== 'object') return
+    for (const key of Object.keys(params)) {
+      if (typeof params[key] === 'string' && !Object.prototype.hasOwnProperty.call(url, key)) url[key] = params[key]
+    }
+  }
+
   static #validateField(validator, field, validation, value) {
     const rules = validation.rule.split('|')
     for (const rule of rules) {
@@ -114,7 +134,7 @@ class Internal {
       })
     }
 
-    this.bindLanguage(Odac, formData)
+    this.bindContext(Odac, formData)
 
     if (formData.expires < Date.now()) {
       Odac.Request.session(`_register_form_${token}`, null)
@@ -283,7 +303,7 @@ class Internal {
       })
     }
 
-    this.bindLanguage(Odac, formData)
+    this.bindContext(Odac, formData)
 
     if (formData.expires < Date.now()) {
       Odac.Request.session(`_login_form_${token}`, null)
@@ -391,7 +411,7 @@ class Internal {
       })
     }
 
-    this.bindLanguage(Odac, formData)
+    this.bindContext(Odac, formData)
 
     if (formData.expires < Date.now()) {
       Odac.Request.session(`_magic_login_form_${token}`, null)
@@ -555,7 +575,7 @@ class Internal {
     const formData = Odac.Request.session(`_custom_form_${token}`)
     if (!formData) return
 
-    this.bindLanguage(Odac, formData)
+    this.bindContext(Odac, formData)
 
     if (formData.expires < Date.now()) {
       Odac.Request.session(`_custom_form_${token}`, null)
@@ -629,7 +649,7 @@ class Internal {
       })
     }
 
-    this.bindLanguage(Odac, formData)
+    this.bindContext(Odac, formData)
 
     if (formData.expires < Date.now()) {
       Odac.Request.session(`_custom_form_${token}`, null)

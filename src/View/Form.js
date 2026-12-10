@@ -268,11 +268,23 @@ class Form {
       ip: Odac.Request.ip,
       // The submission is answered in this language (see Internal.bindLanguage): the URL it
       // is posted to does not carry the language the page was selected in.
-      lang: Odac.Lang?.current?.() ?? null
+      lang: Odac.Lang?.current?.() ?? null,
+      // The submission runs with these route params (see Internal.bindContext): an action on a
+      // page under `/@{org}/...` acts where the page was, not where `/_odac/form` is.
+      params: this.routeParams(Odac)
     }
 
     Odac.View[meta.storageKey][token] = formData
     Odac.Request.session(meta.sessionKeyPrefix + token, formData)
+  }
+
+  // A copy of the page's route params (strings only, as the router writes them).
+  static routeParams(Odac) {
+    const url = Odac.Request?.data?.url
+    const out = {}
+    if (!url || typeof url !== 'object') return out
+    for (const key of Object.keys(url)) if (typeof url[key] === 'string') out[key] = url[key]
+    return out
   }
 
   static extractConfig(html, formToken, type) {

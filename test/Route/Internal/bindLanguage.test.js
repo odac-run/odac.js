@@ -27,7 +27,7 @@ jest.mock('fs', () => ({
 const TOKEN = 'tok123'
 const HEADERS = {'user-agent': 'jest-agent', 'ACCEPT-LANGUAGE': 'en-US,en;q=0.9'}
 
-function makeOdac({formLang = 'tr', type = 'custom', ip = '127.0.0.1', config = {}} = {}) {
+function makeOdac({formLang = 'tr', type = 'custom', ip = '127.0.0.1', config = {}, params, url = {}} = {}) {
   const session = {
     _client: 'client-1',
     [`_${type}_form_${TOKEN}`]: {
@@ -36,7 +36,8 @@ function makeOdac({formLang = 'tr', type = 'custom', ip = '127.0.0.1', config = 
       userAgent: 'jest-agent',
       ip,
       config: {fields: [], sets: [], ...config},
-      ...(formLang !== null && {lang: formLang})
+      ...(formLang !== null && {lang: formLang}),
+      ...(params !== undefined && {params})
     }
   }
   const values = {_odac_form_token: TOKEN, _odac_login_token: TOKEN, _odac_register_token: TOKEN, _odac_magic_login_token: TOKEN}
@@ -49,6 +50,7 @@ function makeOdac({formLang = 'tr', type = 'custom', ip = '127.0.0.1', config = 
     return: jest.fn(data => data),
     validator: () => ({error: async () => false, result: () => ({})}),
     Request: {
+      data: {url},
       ip: '127.0.0.1',
       header: jest.fn(name => HEADERS[name]),
       session: jest.fn((key, value) => {
@@ -133,6 +135,42 @@ describe('Internal.bindLanguage()', () => {
       await Internal.processForm(Odac)
 
       expect(Odac.Lang.current()).toBe('en')
+    })
+  })
+
+  describe('route params of the page', () => {
+    it('runs the submission with the route params the form was rendered under', async () => {
+      const Odac = makeOdac({params: {org: 'acme', project: 'p1'}})
+
+      await Internal.processForm(Odac)
+
+      expect(Odac.Request.data.url).toEqual({org: 'acme', project: 'p1'})
+    })
+
+    it('never overrides a param of the submit URL itself, and ignores non-string values', async () => {
+      const Odac = makeOdac({params: {org: 'acme', project: {x: 1}}, url: {org: 'route'}})
+
+      await Internal.processForm(Odac)
+
+      expect(Odac.Request.data.url).toEqual({org: 'route'})
+    })
+
+    it('leaves the params alone for a form stored without them (rendered before an upgrade)', async () => {
+      const Odac = makeOdac()
+
+      await Internal.processForm(Odac)
+
+      expect(Odac.Request.data.url).toEqual({})
+    })
+
+    it('keeps the params when the token is rotated after a successful action', async () => {
+      const Odac = makeOdac({params: {org: 'acme'}, config: {action: 'Ctrl.save'}})
+      await Internal.processForm(Odac)
+      Odac.Route = {class: {Ctrl: {module: {save: async (_odac, form) => form.success('Saved.')}}}}
+
+      const out = await Internal.customForm(Odac)
+
+      expect(Odac.session[`_custom_form_${out.result._token}`].params).toEqual({org: 'acme'})
     })
   })
 
@@ -233,6 +271,21 @@ describe('Form.storeConfig() language', () => {
     const Odac = makeRenderOdac({current: () => 'pt-BR'})
     Form.storeConfig('t1', {}, Odac, 'form')
     expect(Odac.session._custom_form_t1.lang).toBe('pt-BR')
+  })
+
+  it('stores a copy of the string route params of the page', () => {
+    const Odac = makeRenderOdac({current: () => 'en'})
+    Odac.Request.data = {url: {org: 'acme', project: 'p1', odd: 5}}
+    Form.storeConfig('t1', {}, Odac, 'form')
+    expect(Odac.session._custom_form_t1.params).toEqual({org: 'acme', project: 'p1'})
+    Odac.Request.data.url.org = 'changed'
+    expect(Odac.session._custom_form_t1.params.org).toBe('acme')
+  })
+
+  it('stores no params when the request has none', () => {
+    const Odac = makeRenderOdac({current: () => 'en'})
+    Form.storeConfig('t1', {}, Odac, 'form')
+    expect(Odac.session._custom_form_t1.params).toEqual({})
   })
 
   it('stores null when there is no Lang instance', () => {

@@ -344,6 +344,57 @@ describe('Route.check()', () => {
       expect(mockOdac.Request.data.url.id).toBe('5')
     })
 
+    it('matches a parameter with a literal prefix and strips the prefix from the value', async () => {
+      const handler = jest.fn().mockReturnValue({ok: true})
+      await setupParamRoute(route, '/@{org}/servers', handler)
+
+      const mockOdac = createMockOdac('/@acme/servers')
+      await route.check(mockOdac)
+
+      expect(handler).toHaveBeenCalled()
+      expect(mockOdac.Request.data.url.org).toBe('acme')
+    })
+
+    it('does not match a prefixed parameter without its prefix or with an empty value', async () => {
+      const handler = jest.fn().mockReturnValue({ok: true})
+      await setupParamRoute(route, '/@{org}/servers', handler)
+
+      await route.check(createMockOdac('/acme/servers'))
+      await route.check(createMockOdac('/@/servers'))
+
+      expect(handler).not.toHaveBeenCalled()
+    })
+
+    it('prefers a prefixed parameter over a bare one whatever the declaration order', async () => {
+      const projectHandler = jest.fn().mockReturnValue({project: true})
+      const orgHandler = jest.fn().mockReturnValue({org: true})
+      await setupParamRoute(route, '/{project}/settings', projectHandler)
+      await setupParamRoute(route, '/@{org}/settings', orgHandler)
+
+      const orgOdac = createMockOdac('/@acme/settings')
+      await route.check(orgOdac)
+      expect(orgHandler).toHaveBeenCalled()
+      expect(projectHandler).not.toHaveBeenCalled()
+      expect(orgOdac.Request.data.url.org).toBe('acme')
+
+      const projectOdac = createMockOdac('/p1/settings')
+      await route.check(projectOdac)
+      expect(projectHandler).toHaveBeenCalledTimes(1)
+      expect(projectOdac.Request.data.url.project).toBe('p1')
+    })
+
+    it('prefers a static segment over any parameter at the first segment that differs', async () => {
+      const paramHandler = jest.fn().mockReturnValue({param: true})
+      const staticHandler = jest.fn().mockReturnValue({static: true})
+      await setupParamRoute(route, '/{project}/{page}', paramHandler)
+      await setupParamRoute(route, '/{project}/settings', staticHandler)
+
+      await route.check(createMockOdac('/p1/settings'))
+
+      expect(staticHandler).toHaveBeenCalled()
+      expect(paramHandler).not.toHaveBeenCalled()
+    })
+
     it('should prefer exact match over parametric match', async () => {
       const exactHandler = jest.fn().mockReturnValue({exact: true})
       const paramHandler = jest.fn().mockReturnValue({param: true})
